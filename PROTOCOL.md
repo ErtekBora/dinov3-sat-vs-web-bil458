@@ -3,7 +3,7 @@
 **Proje:** Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-**Sürüm:** v1.4 (5 Aralık 2026)
+**Sürüm:** v1.5 (5 Aralık 2026)
 
 > Bu belge, kod yazılmadan önce sabitlenen bütün deney kararlarını içerir ve kodun tek doğruluk kaynağıdır. Deneyler başladıktan sonra bir karar değişirse, değişiklik en alttaki **Değişiklik Günlüğü**ne tarihiyle ve gerekçesiyle yazılır. **Test sonuçlarına bakarak karar değiştirmek yasaktır.**
 
@@ -199,15 +199,17 @@ Bütün etiket düzeylerinde λ ve k, **tam doğrulama setinde** (4.050 görünt
 | Giriş | 224 × 224 (4.2'deki bicubic büyütme), ImageNet normalizasyonu |
 | Optimizasyon | Adam, lr = 1e-4, weight decay = 1e-4, batch = 64 |
 | Kayıp | Cross-entropy |
-| Veri artırma (yalnızca eğitim) | Rastgele yatay çevirme (p = 0,5), rastgele dikey çevirme (p = 0,5), rastgele 0°/90°/180°/270° döndürme |
-| Tam veri | 15 epoch; her epoch sonunda doğrulama kaybı; **en düşük doğrulama kaybındaki ağırlıklar** seçilir |
-| Few-shot (K = 1, 5, 10, 100) | Sabit **500 optimizasyon adımı**; batch = min(64, eğitim örneği sayısı); her 50 adımda doğrulama kaybı ölçülür; en düşük doğrulama kaybındaki ağırlıklar seçilir |
+| Veri artırma (yalnızca eğitim) | Görüntü başına bağımsız: rastgele yatay çevirme (p = 0,5), rastgele dikey çevirme (p = 0,5), rastgele 0°/90°/180°/270° döndürme |
+| Tam veri | 15 epoch (`drop_last=False`); 0. adımda doğrulama yok, yalnızca epoch `1..15` sonunda doğrulama kaybı; **en düşük doğrulama kaybındaki ağırlıklar** seçilir (eşitlikte erken epoch korunur: `val_loss < best_val_loss`) |
+| Few-shot (K = 1, 5, 10, 100) | Sabit **500 optimizasyon adımı**; batch = min(64, eğitim örneği sayısı), epoch tarzı karıştırma (`drop_last=False`, geçiş bittikçe seed'li `torch.Generator` ile yeniden karıştırılır ve 500. adımda durulur); 0. adımda doğrulama yok, yalnızca adım `50, 100, …, 500`'de doğrulama kaybı ölçülür; en düşük doğrulama kaybındaki ağırlıklar seçilir (eşitlikte erken adım korunur) |
 | Hassasiyet | fp32 (karma hassasiyet yok) |
 | Seed'ler | 0–4 |
 
-**Determinizm:** Her koşudan önce Python/NumPy/PyTorch/CUDA seed'leri sabitlenir; `torch.backends.cudnn.deterministic = True`, `torch.backends.cudnn.benchmark = False`, `torch.use_deterministic_algorithms(True, warn_only=True)`, ortam değişkeni `CUBLAS_WORKSPACE_CONFIG=:4096:8`; eğitim DataLoader'ı seed'li ayrı bir `torch.Generator` kullanır; `num_workers = 0`.
+**Bellek ve ön işleme düzeni:** `cache/eurosat_rgb_uint8.npy` yüklendikten sonra 4.2'deki `resize_uint8_bicubic` ile `27000 × 224 × 224 × 3` boyutlu `uint8` dizi çalışma süresince bellekte (RAM) bir kez oluşturulur ve diske yazılmaz. Doğrulama ve test görüntüleri de `uint8` tutulur; `float32` (`[0, 1]`) dönüşümü ve ImageNet normalizasyonu batch başına GPU üzerinde uygulanır. Eğitim veri artırmasında yatay çevirme, dikey çevirme ve 90° katı döndürme kararları batch geneline tek seferde değil, **her görüntü için bağımsız** olarak koşunun seed'li CPU `torch.Generator` nesnesinden çekilir.
 
-**Kaydedilenler:** epoch/adım bazında eğitim ve doğrulama kaybı ile doğruluğu, seçilen epoch/adım, eğitim süresi, test tahminleri.
+**Determinizm:** `os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"` ayarı Bölüm 0 yapılandırma hücresinde, PyTorch CUDA bağlamı başlatılmadan önce yapılır. Her koşudan önce Python/NumPy/PyTorch/CUDA seed'leri sabitlenir; `torch.backends.cudnn.deterministic = True`, `torch.backends.cudnn.benchmark = False`, `torch.use_deterministic_algorithms(True, warn_only=True)` etkinleştirilir; eğitim DataLoader'ı ve görüntü başına veri artırması seed'li CPU `torch.Generator` kullanır; `num_workers = 0`.
+
+**Kaydedilenler:** epoch/adım bazında eğitim ve doğrulama kaybı ile doğruluğu (`results/resnet_history.csv`), seçilen epoch/adım, eğitim ve test çıkarım süresi (`results/runs.csv`), test olasılıkları (`results/predictions/{run_id}.npy`); model ağırlıkları diske kaydedilmez.
 
 ---
 
@@ -332,12 +334,20 @@ results/
   bootstrap.csv
   complexity.csv
   resnet_history.csv
-  predictions/{run_id}.npy          # test olasılıkları (4050 × 10)
+  predictions/{run_id}.npy          # test olasılıkları (4050 × 10; coğrafi bölmede N_geo_test × 10)
 figures/
+  ornek_goruntuler.png
+  resnet_ogrenme_egrileri.png
 ```
 
-**`runs.csv` sütunları:**
+**`runs.csv` sütunları ve kuralları:**
 `run_id, experiment, split, model, resolution, shots, classifier, seed, hparam_name, hparam_value, n_train, feature_dim, val_acc, test_acc, test_macro_f1, train_time_s, infer_time_s, converged`
+
+- **`run_id` biçimi:** `{model}_r{resolution}_{split}_k{shots}_{classifier}_s{seed}` (`model ∈ {dinov3_sat, dinov3_web, clip, resnet18}`, `split ∈ {random, geo}`, `shots ∈ {"1", "5", "10", "100", "all"}`, `classifier ∈ {lp, knn, finetune}`).
+- **`experiment`:** Koşuyu ilk üreten deneyi gösterir (ör. ResNet-18'de `shots="all"` → `"E1"`, `shots ∈ {"1", "5", "10", "100"}` → `"E2"`). Paylaşılan koşular yeniden çalıştırılmaz; analizler satırları `experiment` etiketiyle değil koşul sütunlarıyla (`split`, `resolution`, `shots`, `model`, `classifier`) seçer.
+- **ResNet-18 sütun değerleri:** `classifier = "finetune"`; tam veride `hparam_name = "best_epoch"`, `hparam_value ∈ [1, 15]`; few-shot'ta `hparam_name = "best_step"`, `hparam_value ∈ {50, 100, …, 500}`; `feature_dim = 512` (son doğrusal sınıflandırıcının giriş boyutu; LP/kNN için de aynı tanım geçerlidir: DINOv3 `2048`, CLIP `1024`); `converged` = boş (`NaN`, yalnızca L-BFGS için kullanılır).
+- **Metrik ölçeği:** `val_acc`, `test_acc`, `test_macro_f1` değerleri `[0, 1]` aralığında oran olarak saklanır.
+- **Atomik yazma sırası ve devam ettirme (resume):** Her koşu bittiğinde dosyalar geçici dosyaya yazılıp `os.replace` ile atomik olarak şu sırayla taşınır: (1) `predictions/{run_id}.npy`, (2) `resnet_history.csv` (varsa), (3) **en son** `runs.csv` satırı (`runs.csv` satırı koşunun tamamlanma işaretidir). Yeniden çalıştırmada doğrulama koşu bazında yapılır (`runs.csv` satırı + beklenen uzunlukta `history` + geçerli `predictions` dosyası); biri eksikse yalnızca o `run_id`'ye ait kalıntılar temizlenip koşu baştan çalıştırılır, diğer `run_id` kayıtlarına dokunulmaz.
 
 ---
 
@@ -378,3 +388,4 @@ Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değ
 | 05.12.2026 | v1.2 | Kaggle erişim testi sonuçları işlendi (14. bölüm); CLIP normalizasyonu tam hassasiyetle yazıldı; `dtype` parametresi ve `np.array` kopyası notu eklendi | 05.12.2026 Kaggle T4 testi (transformers 5.26.0, torch 2.11.0+cu130) |
 | 05.12.2026 | v1.3 | Uygulama planı soruları üzerine netleştirmeler (deney kararı değişmedi): çalışma kökü ve `ALLOW_DOWNLOAD` kuralı; GeoTIFF merkez tanımı; blok sıralaması; coğrafi bölmede ≥150 (test dışı) ve eğitimde ≥100 kuralı, en fazla 50 deneme; indekslerin artan sırada saklanması; JSON/CSV şemaları; görüntü önbelleği ve manifest dosyası | Kodlama ajanının Faz 1 planında sorduğu belirsizlikler |
 | 05.12.2026 | v1.4 | Faz 2 plan soruları üzerine netleştirmeler (deney kararı değişmedi): `complexity.csv` sütun şeması (`total_params` / `trainable_params` ayrımı); çıkarım hızının yalnızca GPU ileri geçişi olarak, asıl çıkarımdan önce ayrı döngüde ölçülmesi; uçtan uca çıkarım süresinin ayrı sütun olması; `results/model_checks.json`; `ciktilar.zip` | Kodlama ajanının Faz 2 planında sorduğu belirsizlikler |
+| 05.12.2026 | v1.5 | Faz 3 plan soruları üzerine netleştirmeler (deney kararı değişmedi): ResNet-18 epoch tarzı batch örnekleme (`drop_last=False`), görüntü başına bağımsız veri artırma, 0. adımda doğrulama olmaması ve eşitlikte erken adım/epoch seçimi, 224 px `uint8` RAM önbelleği ve GPU'da normalizasyon, `CUBLAS_WORKSPACE_CONFIG` konumu; `run_id` biçimi, `runs.csv` sütun kuralları (`experiment`, `hparam`, `feature_dim=512`, `converged=NaN`, oran ölçeği) ve atomik yazma/devam ettirme sırası | Kodlama ajanının Faz 3 planında sorduğu belirsizlikler |

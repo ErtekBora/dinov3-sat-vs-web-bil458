@@ -16,7 +16,7 @@
 #
 # - **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 # - **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-# - **Protokol Sürümü:** `PROTOCOL.md` v1.4
+# - **Protokol Sürümü:** `PROTOCOL.md` v1.5
 #
 # Bu çalışma defteri, deney protokolündeki kararları birebir uygulayacak biçimde tekil ve kendi kendine yeten bir yapıda hazırlanmıştır. Hesaplanan tüm ara ürünler (`splits/`, `cache/`, `features/`, `results/`, `figures/`) diske kaydedilir; kayıtlı dosya mevcutsa yeniden hesaplanmadan doğrudan yüklenir.
 
@@ -77,6 +77,7 @@ if _IS_KAGGLE_ENV and not _geo_coords_mevcut_mu():
 
 # %%
 # Temel kütüphaneler, sürüm raporu ve deterministik tohum yardımcı fonksiyonu
+import copy
 import gc
 import hashlib
 import io
@@ -91,8 +92,8 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Mapping, Sequence
 
-# Deterministik CUDA algoritmaları için çalışma alanı ayarı (torch yüklenmeden önce tanımlanır)
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+# Deterministik CUDA algoritmaları için çalışma alanı ayarı (torch yüklenmeden ve yapılandırma hücresinde tanımlanır)
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -100,8 +101,11 @@ import pandas as pd
 import requests
 import sklearn
 import torch
+import torch.nn as nn
 from PIL import Image
+from sklearn.metrics import f1_score
 from sklearn.model_selection import train_test_split
+from torch.utils.data import DataLoader, Dataset
 from torch.utils.flop_counter import FlopCounterMode
 from tqdm.auto import tqdm
 
@@ -152,7 +156,6 @@ def set_global_seed(seed: int) -> None:
 
 
 ENV_INFO = get_environment_info()
-set_global_seed(42)
 
 print("=== Çalışma Ortamı ve Kütüphane Sürümleri ===")
 for _anahtar, _deger in ENV_INFO.items():
@@ -160,6 +163,9 @@ for _anahtar, _deger in ENV_INFO.items():
 
 # %%
 # Tekil yapılandırma hücresi: çalışma kökü, fazlar arası girdi aktarımı, yollar ve protokol sabitleri
+# PyTorch CUDA bağlamı başlatılmadan önce cuBLAS deterministik çalışma alanı sabitlenir (PROTOCOL.md 6 v1.5)
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+set_global_seed(42)
 
 
 def resolve_root_dir(is_kaggle: bool) -> Path:
@@ -267,10 +273,14 @@ SAMPLE_FIG_PATH: Path = FIGURES_DIR / "ornek_goruntuler.png"
 
 COMPLEXITY_CSV_PATH: Path = RESULTS_DIR / "complexity.csv"
 MODEL_CHECKS_JSON_PATH: Path = RESULTS_DIR / "model_checks.json"
+RUNS_CSV_PATH: Path = RESULTS_DIR / "runs.csv"
+RESNET_HISTORY_CSV_PATH: Path = RESULTS_DIR / "resnet_history.csv"
+PREDICTIONS_DIR: Path = RESULTS_DIR / "predictions"
+RESNET_CURVE_FIG_PATH: Path = FIGURES_DIR / "resnet_ogrenme_egrileri.png"
 OUTPUT_ZIP_PATH: Path = ROOT_DIR / "ciktilar.zip"
 
 # Protokol ve Zenodo kaynak sabitleri
-PROTOCOL_VERSION: str = "v1.4"
+PROTOCOL_VERSION: str = "v1.5"
 ZENODO_RECORD_ID: str = "7711810"
 ZENODO_DOI: str = "10.5281/zenodo.7711810"
 ZENODO_API_URL: str = f"https://zenodo.org/api/records/{ZENODO_RECORD_ID}"
@@ -415,6 +425,53 @@ COMPLEXITY_COLUMNS: list[str] = [
     "lp_infer_time_s",
     "knn_train_time_s",
     "knn_infer_time_s",
+]
+
+# Faz 3 (ResNet-18 baseline) ve ortak runs.csv sabitleri (PROTOCOL.md 6 ve 12 v1.5)
+RESNET_MODEL_KEY: str = "resnet18"
+RESNET_RESOLUTION: int = 224
+RESNET_FEATURE_DIM: int = 512
+RESNET_EXPECTED_PARAMS: int = 11_181_642
+RESNET_LR: float = 1e-4
+RESNET_WEIGHT_DECAY: float = 1e-4
+RESNET_BATCH_SIZE: int = 64
+RESNET_FULL_EPOCHS: int = 15
+RESNET_FEWSHOT_STEPS: int = 500
+RESNET_EVAL_EVERY_STEPS: int = 50
+RESNET_SHOT_LEVELS: list[str] = ["all", "1", "5", "10", "100"]
+
+RUNS_COLUMNS: list[str] = [
+    "run_id",
+    "experiment",
+    "split",
+    "model",
+    "resolution",
+    "shots",
+    "classifier",
+    "seed",
+    "hparam_name",
+    "hparam_value",
+    "n_train",
+    "feature_dim",
+    "val_acc",
+    "test_acc",
+    "test_macro_f1",
+    "train_time_s",
+    "infer_time_s",
+    "converged",
+]
+
+RESNET_HISTORY_COLUMNS: list[str] = [
+    "run_id",
+    "shots",
+    "seed",
+    "unit",
+    "step_or_epoch",
+    "train_loss",
+    "train_acc",
+    "val_loss",
+    "val_acc",
+    "is_best",
 ]
 
 print(f"IS_KAGGLE      : {IS_KAGGLE}")
@@ -1692,6 +1749,1041 @@ print(_norm_tablo_df.to_string(index=False))
 
 # %% [markdown]
 # ## 3. Temel çizgi
+#
+# Bu bölümde `PROTOCOL.md` Bölüm 6 ve Bölüm 12 (v1.5) kapsamındaki **ResNet-18 tam ince ayar (fine-tuning)** temel çizgi modelinin, görüntü başına bağımsız veri artırmasının, epoch tarzı deterministik eğitim döngüsünün ve koşu bazlı atomik devam ettirme (resume) mekanizmasının **yalnızca sınıf ve fonksiyon tanımları** yer alır. Koşuların çalıştırılması, karmaşıklık ölçümü ve öğrenme eğrisi çizimi Bölüm 5'te gerçekleştirilir.
+
+# %%
+# 3.1 ResNet-18 model, veri kümesi ve görüntü başına bağımsız veri artırma tanımları (PROTOCOL.md 6)
+
+
+def make_run_id(
+    model: str,
+    resolution: int,
+    split: str,
+    shots: str,
+    classifier: str,
+    seed: int,
+) -> str:
+    """
+    Faz 3 ve Faz 4 genelinde çakışmasız tekil koşu kimliği üretir:
+    {model}_r{resolution}_{split}_k{shots}_{classifier}_s{seed}
+    """
+    gecerli_modeller = {"dinov3_sat", "dinov3_web", "clip", "resnet18"}
+    gecerli_bolmeler = {"random", "geo"}
+    gecerli_etiketler = {"1", "5", "10", "100", "all"}
+    gecerli_siniflandiricilar = {"lp", "knn", "finetune"}
+
+    shots_str = str(shots)
+    assert model in gecerli_modeller, f"Geçersiz model adı: {model}"
+    assert split in gecerli_bolmeler, f"Geçersiz bölme adı: {split}"
+    assert shots_str in gecerli_etiketler, f"Geçersiz etiket düzeyi (shots): {shots_str}"
+    assert classifier in gecerli_siniflandiricilar, f"Geçersiz sınıflandırıcı adı: {classifier}"
+    return f"{model}_r{int(resolution)}_{split}_k{shots_str}_{classifier}_s{int(seed)}"
+
+
+def set_strict_run_seed(seed: int) -> tuple[torch.Generator, torch.Generator]:
+    """
+    Koşu öncesi Python, NumPy, PyTorch ve CUDA tohumlarını ile deterministik cuDNN/algoritma
+    bayraklarını sabitler; DataLoader karıştırması ve görüntü başına veri artırma için
+    koşuya özgü tohumlanmış CPU torch.Generator nesnelerini döndürür.
+    """
+    seed_int = int(seed)
+    random.seed(seed_int)
+    np.random.seed(seed_int)
+    torch.manual_seed(seed_int)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed_int)
+
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+    loader_gen = torch.Generator(device="cpu")
+    loader_gen.manual_seed(seed_int)
+
+    aug_gen = torch.Generator(device="cpu")
+    aug_gen.manual_seed(seed_int + 1_000_003)
+    return loader_gen, aug_gen
+
+
+def normalize_uint8_on_device(
+    batch_uint8: torch.Tensor,
+    mean: Sequence[float],
+    std: Sequence[float],
+    device: torch.device,
+) -> torch.Tensor:
+    """
+    (B, R, R, 3) şekilli uint8 tensörü hedef cihaza taşıyıp cihaz üzerinde fp32 [0, 1]
+    ölçeklemesi ve kanal bazlı normalizasyon uygular -> (B, 3, R, R) float32.
+    """
+    assert batch_uint8.dtype == torch.uint8 and batch_uint8.ndim == 4 and batch_uint8.shape[-1] == 3, (
+        f"Beklenen (B, R, R, 3) uint8 tensör, alınan: {batch_uint8.shape} ({batch_uint8.dtype})"
+    )
+    x = batch_uint8.to(device=device, non_blocking=False).permute(0, 3, 1, 2).to(dtype=torch.float32)
+    x = x / 255.0
+    mean_t = torch.tensor(mean, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    std_t = torch.tensor(std, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    return (x - mean_t) / std_t
+
+
+def augment_satellite_batch(
+    x: torch.Tensor,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """
+    (B, C, H, W) eğitim yığınına GÖRÜNTÜ BAŞINA BAĞIMSIZ veri artırma uygular (PROTOCOL.md 6 v1.5):
+    - Yatay çevirme (p = 0,5)
+    - Dikey çevirme (p = 0,5)
+    - 0 / 90 / 180 / 270 derece döndürme (her biri p = 0,25)
+    Tüm rastgele kararlar koşunun tohumlu CPU torch.Generator nesnesinden görüntü başına ayrı çekilir.
+    """
+    assert x.ndim == 4 and x.shape[2] == x.shape[3], (
+        f"Kare (B, C, H, W) tensör bekleniyordu, alınan: {x.shape}"
+    )
+    bsz = x.shape[0]
+    if bsz == 0:
+        return x.clone()
+
+    hflip_cpu = torch.rand(bsz, generator=generator, device="cpu") < 0.5
+    vflip_cpu = torch.rand(bsz, generator=generator, device="cpu") < 0.5
+    rot_k_cpu = torch.randint(0, 4, (bsz,), generator=generator, device="cpu")
+
+    h_mask = hflip_cpu.to(device=x.device).view(bsz, 1, 1, 1)
+    v_mask = vflip_cpu.to(device=x.device).view(bsz, 1, 1, 1)
+    rot_k_dev = rot_k_cpu.to(device=x.device).view(bsz, 1, 1, 1)
+
+    cikti = torch.where(h_mask, torch.flip(x, dims=[3]), x)
+    baz_cevrilmis = torch.where(v_mask, torch.flip(cikti, dims=[2]), cikti)
+    cikti = baz_cevrilmis
+    for k_degeri in (1, 2, 3):
+        cikti = torch.where(
+            rot_k_dev == k_degeri,
+            torch.rot90(baz_cevrilmis, k=k_degeri, dims=[2, 3]),
+            cikti,
+        )
+    return cikti.contiguous()
+
+
+class Uint8IndexDataset(Dataset):
+    """Bellekteki uint8 görüntü dizisinden alt küme indeksleriyle (görüntü, etiket) döndüren veri kümesi."""
+
+    def __init__(
+        self,
+        images_uint8: np.ndarray,
+        all_labels: np.ndarray,
+        subset_indices: np.ndarray,
+    ) -> None:
+        assert images_uint8.dtype == np.uint8 and images_uint8.ndim == 4
+        self.images_uint8 = images_uint8
+        self.all_labels = np.asarray(all_labels, dtype=np.int64)
+        self.subset_indices = np.asarray(subset_indices, dtype=np.int64)
+
+    def __len__(self) -> int:
+        return int(len(self.subset_indices))
+
+    def __getitem__(self, item: int) -> tuple[torch.Tensor, int]:
+        kanonik_idx = int(self.subset_indices[item])
+        goruntu_t = torch.from_numpy(self.images_uint8[kanonik_idx])
+        etiket = int(self.all_labels[kanonik_idx])
+        return goruntu_t, etiket
+
+
+def create_resnet18_classifier(
+    num_classes: int = 10,
+    pretrained: bool = True,
+) -> nn.Module:
+    """
+    torchvision ResNet-18 modelini oluşturur (pretrained=True ise IMAGENET1K_V1 ağırlıklarıyla),
+    son katmanı Linear(512, num_classes) ile değiştirir ve tüm parametreleri fp32 öğrenilebilir yapar.
+    """
+    from torchvision.models import ResNet18_Weights, resnet18
+
+    agirliklar = ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
+    model = resnet18(weights=agirliklar)
+    in_features = int(model.fc.in_features)
+    assert in_features == RESNET_FEATURE_DIM, f"Beklenen fc giriş boyutu 512, alınan: {in_features}"
+    model.fc = nn.Linear(in_features, num_classes)
+    model = model.to(dtype=torch.float32)
+    model.requires_grad_(True)
+
+    toplam_p = int(sum(p.numel() for p in model.parameters()))
+    egitilebilir_p = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
+    assert toplam_p == egitilebilir_p, "ResNet-18 tam ince ayarda trainable_params == total_params olmalıdır!"
+    if num_classes == 10:
+        assert toplam_p == RESNET_EXPECTED_PARAMS, (
+            f"ResNet-18 parametre sayısı {RESNET_EXPECTED_PARAMS} olmalıydı, alınan: {toplam_p}"
+        )
+    return model
+
+
+def get_resnet_train_indices(
+    shots: str,
+    seed: int,
+    random_splits: Mapping[int, Mapping[str, np.ndarray]],
+    fewshot_random: Mapping[int, Mapping[str, np.ndarray]],
+) -> np.ndarray:
+    """Rastgele bölmede ilgili tohum ve etiket düzeyi ('all' veya '1','5','10','100') eğitim indekslerini döndürür."""
+    shots_str = str(shots)
+    if shots_str == "all":
+        return np.asarray(random_splits[int(seed)]["train"], dtype=np.int64)
+    if shots_str in {"1", "5", "10", "100"}:
+        return np.asarray(fewshot_random[int(seed)][shots_str], dtype=np.int64)
+    raise ValueError(f"Geçersiz etiket düzeyi: {shots_str}")
+
+# %%
+# 3.2 ResNet-18 eğitim, değerlendirme, koşu bazlı devam ettirme (resume) ve görselleştirme fonksiyonları
+
+
+def evaluate_resnet_classifier(
+    model: nn.Module,
+    images_uint8: np.ndarray,
+    all_labels: np.ndarray,
+    eval_indices: np.ndarray,
+    device: torch.device,
+    batch_size: int = 64,
+    return_probs_and_f1: bool = False,
+) -> dict[str, Any]:
+    """
+    Modeli eval() ve inference_mode() altında verilen indeks kümesi üzerinde değerlendirir.
+    Görüntüler uint8 dizisinden batch başına alınıp hedef cihazda normalize edilir.
+    """
+    idx_arr = np.asarray(eval_indices, dtype=np.int64)
+    lbl_all = np.asarray(all_labels, dtype=np.int64)
+    n_ornek = len(idx_arr)
+    assert n_ornek > 0, "Değerlendirme kümesi boş olamaz."
+
+    mean = MODEL_NORMALIZATION[RESNET_MODEL_KEY]["mean"]
+    std = MODEL_NORMALIZATION[RESNET_MODEL_KEY]["std"]
+    criterion_sum = nn.CrossEntropyLoss(reduction="sum")
+
+    was_training = model.training
+    model.eval()
+
+    toplam_kayip = 0.0
+    dogru_sayisi = 0
+    olasilik_parcalari: list[np.ndarray] = []
+    tahmin_parcalari: list[np.ndarray] = []
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t0 = time.perf_counter()
+
+    with torch.inference_mode():
+        for bas in range(0, n_ornek, batch_size):
+            bitis = min(bas + batch_size, n_ornek)
+            dilim_idx = idx_arr[bas:bitis]
+            batch_u8 = torch.from_numpy(images_uint8[dilim_idx])
+            x_dev = normalize_uint8_on_device(batch_u8, mean, std, device)
+            y_dev = torch.as_tensor(lbl_all[dilim_idx], dtype=torch.long, device=device)
+
+            logits = model(x_dev)
+            kayip = criterion_sum(logits, y_dev)
+            if not bool(torch.isfinite(kayip)):
+                raise RuntimeError("ResNet-18 değerlendirme sırasında NaN/Inf kayıp üretti!")
+
+            toplam_kayip += float(kayip.item())
+            preds = logits.argmax(dim=1)
+            dogru_sayisi += int((preds == y_dev).sum().item())
+
+            if return_probs_and_f1:
+                probs = torch.softmax(logits, dim=-1)
+                olasilik_parcalari.append(probs.cpu().numpy().astype(np.float32, copy=False))
+                tahmin_parcalari.append(preds.cpu().numpy().astype(np.int64, copy=False))
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    infer_time_s = float(time.perf_counter() - t0)
+
+    if was_training:
+        model.train()
+
+    sonuc: dict[str, Any] = {
+        "loss": float(toplam_kayip / n_ornek),
+        "acc": float(dogru_sayisi / n_ornek),
+        "infer_time_s": infer_time_s,
+    }
+    if return_probs_and_f1:
+        probs_all = np.concatenate(olasilik_parcalari, axis=0).astype(np.float32, copy=False)
+        preds_all = np.concatenate(tahmin_parcalari, axis=0)
+        y_gercek = lbl_all[idx_arr]
+        sonuc["probs"] = probs_all
+        sonuc["macro_f1"] = float(f1_score(y_gercek, preds_all, average="macro"))
+    return sonuc
+
+
+def train_resnet18_single_run(
+    shots: str,
+    seed: int,
+    images_224_uint8: np.ndarray,
+    all_labels: np.ndarray,
+    train_idx: np.ndarray,
+    val_idx: np.ndarray,
+    test_idx: np.ndarray,
+    device: torch.device,
+    pretrained: bool = True,
+    num_classes: int = 10,
+    lr: float = RESNET_LR,
+    weight_decay: float = RESNET_WEIGHT_DECAY,
+    batch_size: int = RESNET_BATCH_SIZE,
+    full_epochs: int = RESNET_FULL_EPOCHS,
+    fewshot_steps: int = RESNET_FEWSHOT_STEPS,
+    eval_every_steps: int = RESNET_EVAL_EVERY_STEPS,
+) -> tuple[dict[str, Any], pd.DataFrame, np.ndarray]:
+    """
+    Tek bir (shots, seed) koşusu için ResNet-18 tam ince ayar eğitimini çalıştırır (PROTOCOL.md 6 v1.5):
+    - 0. adımda doğrulama yapılmaz; yalnızca epoch 1..15 (tam veri) veya adım 50..500 (few-shot) noktalarında ölçülür.
+    - En düşük doğrulama kaybındaki ağırlıklar bellekte tutulur (eşitlikte erken olan korunur: val_loss < best_val_loss).
+    - Test kümesi yalnızca en sonda, seçilen en iyi ağırlıklarla tek bir kez değerlendirilir.
+    """
+    shots_str = str(shots)
+    seed_int = int(seed)
+    run_id = make_run_id(
+        model=RESNET_MODEL_KEY,
+        resolution=RESNET_RESOLUTION,
+        split="random",
+        shots=shots_str,
+        classifier="finetune",
+        seed=seed_int,
+    )
+
+    loader_gen, aug_gen = set_strict_run_seed(seed_int)
+    model = create_resnet18_classifier(num_classes=num_classes, pretrained=pretrained).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    criterion = nn.CrossEntropyLoss()
+
+    mean = MODEL_NORMALIZATION[RESNET_MODEL_KEY]["mean"]
+    std = MODEL_NORMALIZATION[RESNET_MODEL_KEY]["std"]
+
+    n_train = int(len(train_idx))
+    etkin_batch = int(batch_size) if shots_str == "all" else int(min(batch_size, n_train))
+    train_ds = Uint8IndexDataset(images_224_uint8, all_labels, train_idx)
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=etkin_batch,
+        shuffle=True,
+        drop_last=False,
+        num_workers=0,
+        generator=loader_gen,
+    )
+
+    best_val_loss = float("inf")
+    best_val_acc = 0.0
+    best_step_or_epoch = -1
+    best_state_cpu: dict[str, torch.Tensor] | None = None
+    gecmis_satirlari: list[dict[str, Any]] = []
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t_egitim_bas = time.perf_counter()
+
+    if shots_str == "all":
+        for epoch in range(1, int(full_epochs) + 1):
+            model.train()
+            kayip_toplam = 0.0
+            dogru_toplam = 0
+            ornek_toplam = 0
+
+            for batch_u8, batch_y in train_loader:
+                x_dev = normalize_uint8_on_device(batch_u8, mean, std, device)
+                x_dev = augment_satellite_batch(x_dev, aug_gen)
+                y_dev = batch_y.to(device=device, dtype=torch.long)
+
+                optimizer.zero_grad(set_to_none=True)
+                logits = model(x_dev)
+                loss = criterion(logits, y_dev)
+                if not bool(torch.isfinite(loss)):
+                    raise RuntimeError(f"{run_id} epoch {epoch} sırasında NaN/Inf eğitim kaybı!")
+                loss.backward()
+                optimizer.step()
+
+                bsz_mevcut = int(y_dev.shape[0])
+                kayip_toplam += float(loss.item()) * bsz_mevcut
+                dogru_toplam += int((logits.argmax(dim=1) == y_dev).sum().item())
+                ornek_toplam += bsz_mevcut
+
+            train_loss = kayip_toplam / max(ornek_toplam, 1)
+            train_acc = dogru_toplam / max(ornek_toplam, 1)
+            val_sonuc = evaluate_resnet_classifier(
+                model=model,
+                images_uint8=images_224_uint8,
+                all_labels=all_labels,
+                eval_indices=val_idx,
+                device=device,
+                batch_size=batch_size,
+                return_probs_and_f1=False,
+            )
+
+            if val_sonuc["loss"] < best_val_loss:
+                best_val_loss = float(val_sonuc["loss"])
+                best_val_acc = float(val_sonuc["acc"])
+                best_step_or_epoch = int(epoch)
+                best_state_cpu = {
+                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                }
+
+            gecmis_satirlari.append(
+                {
+                    "run_id": run_id,
+                    "shots": shots_str,
+                    "seed": seed_int,
+                    "unit": "epoch",
+                    "step_or_epoch": int(epoch),
+                    "train_loss": float(train_loss),
+                    "train_acc": float(train_acc),
+                    "val_loss": float(val_sonuc["loss"]),
+                    "val_acc": float(val_sonuc["acc"]),
+                    "is_best": False,
+                }
+            )
+    else:
+        adim = 0
+        pencere_kayip = 0.0
+        pencere_dogru = 0
+        pencere_ornek = 0
+        model.train()
+
+        while adim < int(fewshot_steps):
+            for batch_u8, batch_y in train_loader:
+                adim += 1
+                x_dev = normalize_uint8_on_device(batch_u8, mean, std, device)
+                x_dev = augment_satellite_batch(x_dev, aug_gen)
+                y_dev = batch_y.to(device=device, dtype=torch.long)
+
+                optimizer.zero_grad(set_to_none=True)
+                logits = model(x_dev)
+                loss = criterion(logits, y_dev)
+                if not bool(torch.isfinite(loss)):
+                    raise RuntimeError(f"{run_id} adım {adim} sırasında NaN/Inf eğitim kaybı!")
+                loss.backward()
+                optimizer.step()
+
+                bsz_mevcut = int(y_dev.shape[0])
+                pencere_kayip += float(loss.item()) * bsz_mevcut
+                pencere_dogru += int((logits.argmax(dim=1) == y_dev).sum().item())
+                pencere_ornek += bsz_mevcut
+
+                if adim % int(eval_every_steps) == 0 or adim == int(fewshot_steps):
+                    train_loss = pencere_kayip / max(pencere_ornek, 1)
+                    train_acc = pencere_dogru / max(pencere_ornek, 1)
+                    pencere_kayip = 0.0
+                    pencere_dogru = 0
+                    pencere_ornek = 0
+
+                    val_sonuc = evaluate_resnet_classifier(
+                        model=model,
+                        images_uint8=images_224_uint8,
+                        all_labels=all_labels,
+                        eval_indices=val_idx,
+                        device=device,
+                        batch_size=batch_size,
+                        return_probs_and_f1=False,
+                    )
+                    model.train()
+
+                    if val_sonuc["loss"] < best_val_loss:
+                        best_val_loss = float(val_sonuc["loss"])
+                        best_val_acc = float(val_sonuc["acc"])
+                        best_step_or_epoch = int(adim)
+                        best_state_cpu = {
+                            k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                        }
+
+                    gecmis_satirlari.append(
+                        {
+                            "run_id": run_id,
+                            "shots": shots_str,
+                            "seed": seed_int,
+                            "unit": "step",
+                            "step_or_epoch": int(adim),
+                            "train_loss": float(train_loss),
+                            "train_acc": float(train_acc),
+                            "val_loss": float(val_sonuc["loss"]),
+                            "val_acc": float(val_sonuc["acc"]),
+                            "is_best": False,
+                        }
+                    )
+
+                if adim >= int(fewshot_steps):
+                    break
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    train_time_s = float(time.perf_counter() - t_egitim_bas)
+
+    assert best_state_cpu is not None and best_step_or_epoch > 0, (
+        f"{run_id} için geçerli en iyi ağırlık seçilemedi!"
+    )
+    for satir in gecmis_satirlari:
+        satir["is_best"] = bool(satir["step_or_epoch"] == best_step_or_epoch)
+
+    # Test kümesi koşu başına YALNIZCA BİR KEZ, seçilen en iyi ağırlıklarla değerlendirilir
+    model.load_state_dict(best_state_cpu)
+    test_sonuc = evaluate_resnet_classifier(
+        model=model,
+        images_uint8=images_224_uint8,
+        all_labels=all_labels,
+        eval_indices=test_idx,
+        device=device,
+        batch_size=batch_size,
+        return_probs_and_f1=True,
+    )
+    test_probs = test_sonuc["probs"]
+
+    del model, optimizer, best_state_cpu
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    run_row: dict[str, Any] = {
+        "run_id": run_id,
+        "experiment": "E1" if shots_str == "all" else "E2",
+        "split": "random",
+        "model": RESNET_MODEL_KEY,
+        "resolution": RESNET_RESOLUTION,
+        "shots": shots_str,
+        "classifier": "finetune",
+        "seed": seed_int,
+        "hparam_name": "best_epoch" if shots_str == "all" else "best_step",
+        "hparam_value": int(best_step_or_epoch),
+        "n_train": n_train,
+        "feature_dim": RESNET_FEATURE_DIM,
+        "val_acc": float(best_val_acc),
+        "test_acc": float(test_sonuc["acc"]),
+        "test_macro_f1": float(test_sonuc["macro_f1"]),
+        "train_time_s": round(train_time_s, 4),
+        "infer_time_s": round(float(test_sonuc["infer_time_s"]), 4),
+        "converged": np.nan,
+    }
+    history_df = pd.DataFrame(gecmis_satirlari, columns=RESNET_HISTORY_COLUMNS)
+    return run_row, history_df, test_probs
+
+
+def validate_prediction_probs_file(
+    pred_path: Path,
+    expected_rows: int = RANDOM_TEST_SIZE,
+    num_classes: int = 10,
+) -> bool:
+    """Tahmin olasılık dosyasının (N_test, C) float32, sonlu ve satır toplamlarının ~1 olduğunu denetler."""
+    if not pred_path.is_file():
+        return False
+    try:
+        arr = np.load(pred_path)
+    except Exception:
+        return False
+    if arr.shape != (expected_rows, num_classes) or arr.dtype != np.float32:
+        return False
+    if not bool(np.isfinite(arr).all()):
+        return False
+    if not bool(np.all(arr >= -1e-5) and np.all(arr <= 1.0 + 1e-5)):
+        return False
+    return bool(np.allclose(arr.sum(axis=1), 1.0, atol=1e-3))
+
+
+def is_resnet_run_complete(
+    run_id: str,
+    expected_hist_len: int,
+    runs_csv_path: Path,
+    hist_csv_path: Path,
+    pred_dir: Path,
+    expected_test_rows: int = RANDOM_TEST_SIZE,
+    num_classes: int = 10,
+) -> bool:
+    """
+    Bir ResNet-18 koşusunun eksiksiz tamamlanıp tamamlanmadığını koşu bazında denetler:
+    (1) runs.csv içinde tekil ve geçerli satır,
+    (2) resnet_history.csv içinde beklenen sayıda (tam veri: 15, few-shot: 10) geçerli satır,
+    (3) predictions/{run_id}.npy dosyasının şekil, sonluluk ve olasılık toplamı doğruluğu.
+    """
+    if not (runs_csv_path.is_file() and hist_csv_path.is_file()):
+        return False
+    if not validate_prediction_probs_file(
+        pred_dir / f"{run_id}.npy",
+        expected_rows=expected_test_rows,
+        num_classes=num_classes,
+    ):
+        return False
+
+    try:
+        runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+        hist_df = pd.read_csv(hist_csv_path, dtype={"run_id": str, "shots": str})
+    except Exception:
+        return False
+
+    r_alt = runs_df[runs_df["run_id"] == run_id]
+    if len(r_alt) != 1:
+        return False
+    zorunlu_metrikler = r_alt[["val_acc", "test_acc", "test_macro_f1"]].to_numpy(dtype=np.float64)
+    if not bool(np.isfinite(zorunlu_metrikler).all()):
+        return False
+
+    h_alt = hist_df[hist_df["run_id"] == run_id]
+    if len(h_alt) != int(expected_hist_len):
+        return False
+    h_degerler = h_alt[["train_loss", "val_loss"]].to_numpy(dtype=np.float64)
+    return bool(np.isfinite(h_degerler).all())
+
+
+def clean_partial_resnet_run(
+    run_id: str,
+    runs_csv_path: Path,
+    hist_csv_path: Path,
+) -> None:
+    """
+    Yarım kalmış bir koşu yeniden başlatılmadan önce runs.csv ve resnet_history.csv içinden
+    YALNIZCA ilgili run_id satırlarını atomik olarak temizler; diğer run_id kayıtlarına dokunmaz.
+    """
+    if hist_csv_path.is_file():
+        hist_df = pd.read_csv(hist_csv_path, dtype={"run_id": str, "shots": str})
+        if (hist_df["run_id"] == run_id).any():
+            temiz_hist = hist_df[hist_df["run_id"] != run_id]
+            gecici_h = hist_csv_path.with_suffix(".csv.tmp")
+            temiz_hist.to_csv(gecici_h, index=False)
+            os.replace(gecici_h, hist_csv_path)
+
+    if runs_csv_path.is_file():
+        runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+        if (runs_df["run_id"] == run_id).any():
+            temiz_runs = runs_df[runs_df["run_id"] != run_id]
+            gecici_r = runs_csv_path.with_suffix(".csv.tmp")
+            temiz_runs.to_csv(gecici_r, index=False)
+            os.replace(gecici_r, runs_csv_path)
+
+
+def save_resnet_run_outputs(
+    run_row: Mapping[str, Any],
+    run_hist_df: pd.DataFrame,
+    test_probs: np.ndarray,
+    runs_csv_path: Path,
+    hist_csv_path: Path,
+    pred_dir: Path,
+) -> None:
+    """
+    Koşu çıktılarını PROTOCOL.md 12 (v1.5) atomik yazma sırasıyla kaydeder:
+    1) predictions/{run_id}.npy
+    2) resnet_history.csv
+    3) EN SON runs.csv satırı (koşunun tamamlanma işaretidir).
+    Başka hiçbir run_id satırına dokunmaz.
+    """
+    run_id = str(run_row["run_id"])
+    probs_f32 = np.asarray(test_probs, dtype=np.float32)
+    assert bool(np.isfinite(probs_f32).all()), f"{run_id} test olasılıklarında NaN/Inf var!"
+    assert bool(np.allclose(probs_f32.sum(axis=1), 1.0, atol=1e-3)), (
+        f"{run_id} test olasılık satır toplamları 1 değil!"
+    )
+
+    # 1) Önce test olasılıkları (.npy) atomik olarak taşınır
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    hedef_pred = pred_dir / f"{run_id}.npy"
+    gecici_pred = pred_dir / f"{run_id}_tmp.npy"
+    np.save(gecici_pred, probs_f32)
+    os.replace(gecici_pred, hedef_pred)
+
+    # 2) Sonra resnet_history.csv güncellenir (yalnızca aynı run_id varsa yenilenir)
+    hist_csv_path.parent.mkdir(parents=True, exist_ok=True)
+    yeni_hist = run_hist_df[RESNET_HISTORY_COLUMNS].copy()
+    if hist_csv_path.is_file():
+        mevcut_hist = pd.read_csv(hist_csv_path, dtype={"run_id": str, "shots": str})
+        mevcut_hist = mevcut_hist[mevcut_hist["run_id"] != run_id]
+        birlesik_hist = pd.concat([mevcut_hist, yeni_hist], ignore_index=True)
+    else:
+        birlesik_hist = yeni_hist
+    gecici_hist = hist_csv_path.with_suffix(".csv.tmp")
+    birlesik_hist.to_csv(gecici_hist, index=False)
+    os.replace(gecici_hist, hist_csv_path)
+
+    # 3) EN SON runs.csv satırı atomik olarak yazılır (tamamlanma işareti)
+    runs_csv_path.parent.mkdir(parents=True, exist_ok=True)
+    yeni_satir_df = pd.DataFrame([dict(run_row)], columns=RUNS_COLUMNS)
+    if runs_csv_path.is_file():
+        mevcut_runs = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+        mevcut_runs = mevcut_runs[mevcut_runs["run_id"] != run_id]
+        birlesik_runs = pd.concat([mevcut_runs, yeni_satir_df], ignore_index=True)
+    else:
+        birlesik_runs = yeni_satir_df
+    gecici_runs = runs_csv_path.with_suffix(".csv.tmp")
+    birlesik_runs.to_csv(gecici_runs, index=False)
+    os.replace(gecici_runs, runs_csv_path)
+
+
+def measure_resnet18_complexity(
+    rgb_uint8: np.ndarray,
+    complexity_csv_path: Path,
+    device: torch.device,
+    batch_size: int = FEATURE_BATCH_SIZE,
+    warmup_batches: int = THROUGHPUT_WARMUP_BATCHES,
+    measure_batches: int = THROUGHPUT_MEASURE_BATCHES,
+) -> pd.DataFrame:
+    """
+    results/complexity.csv içinde ('resnet18', 224) satırı yoksa Faz 2 ile birebir aynı
+    yöntemle (eval modunda tek ileri geçiş FLOP + 10 ısınma / 50 ölçüm batch'i GPU throughput)
+    ölçer ve Faz 2 satırlarını koruyarak tabloya ekler (PROTOCOL.md 10).
+    """
+    mevcut_satirlar: list[dict[str, Any]] = []
+    if complexity_csv_path.is_file():
+        mevcut_df = pd.read_csv(complexity_csv_path)
+        if (
+            (mevcut_df["model"].astype(str) == RESNET_MODEL_KEY)
+            & (mevcut_df["resolution"].astype(int) == RESNET_RESOLUTION)
+        ).any():
+            print("BİLGİ: complexity.csv içinde resnet18 (224px) satırı zaten mevcut; yeniden ölçülmedi.")
+            return mevcut_df
+        mevcut_satirlar = mevcut_df.to_dict(orient="records")
+
+    model = create_resnet18_classifier(num_classes=len(CLASS_NAMES), pretrained=False).to(device)
+    model.eval()
+
+    total_params = int(sum(p.numel() for p in model.parameters()))
+    trainable_params = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
+    assert total_params == trainable_params == RESNET_EXPECTED_PARAMS
+
+    mean = MODEL_NORMALIZATION[RESNET_MODEL_KEY]["mean"]
+    std = MODEL_NORMALIZATION[RESNET_MODEL_KEY]["std"]
+
+    # Tek görüntülük ileri geçiş FLOP ölçümü
+    tek_ornek = preprocess_rgb_batch(rgb_uint8[:1], RESNET_RESOLUTION, mean, std).to(device)
+    with torch.no_grad(), FlopCounterMode(display=False) as flop_sayaci:
+        _ = model(tek_ornek)
+    flops_per_image = int(flop_sayaci.get_total_flops())
+    assert flops_per_image > 0, "ResNet-18 FLOP ölçümü 0 döndü!"
+    del tek_ornek
+
+    # İlk 64 x 60 görüntünün önceden ön işlenmesi ve 10 ısınma + 50 ölçüm batch'i GPU hızı
+    toplam_batch = warmup_batches + measure_batches
+    on_islenmis_batchler: list[torch.Tensor] = [
+        preprocess_rgb_batch(
+            rgb_uint8[b * batch_size : (b + 1) * batch_size],
+            resolution=RESNET_RESOLUTION,
+            mean=mean,
+            std=std,
+        )
+        for b in range(toplam_batch)
+    ]
+
+    toplam_gpu_suresi = 0.0
+    with torch.inference_mode():
+        for b in range(warmup_batches):
+            x_gpu = on_islenmis_batchler[b].to(device)
+            _ = model(x_gpu)
+            del x_gpu
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+        for b in range(warmup_batches, toplam_batch):
+            x_gpu = on_islenmis_batchler[b].to(device)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t0 = time.perf_counter()
+            _ = model(x_gpu)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            toplam_gpu_suresi += time.perf_counter() - t0
+            del x_gpu
+
+    del on_islenmis_batchler, model
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    throughput = float((measure_batches * batch_size) / max(toplam_gpu_suresi, 1e-12))
+    yeni_satir: dict[str, Any] = {
+        "model": RESNET_MODEL_KEY,
+        "resolution": RESNET_RESOLUTION,
+        "total_params": total_params,
+        "trainable_params": trainable_params,
+        "flops_per_image": flops_per_image,
+        "throughput_img_per_s": round(throughput, 3),
+        "feature_extract_time_s": np.nan,
+        "lp_train_time_s": np.nan,
+        "lp_infer_time_s": np.nan,
+        "knn_train_time_s": np.nan,
+        "knn_infer_time_s": np.nan,
+    }
+    guncel_df = pd.DataFrame([*mevcut_satirlar, yeni_satir], columns=COMPLEXITY_COLUMNS)
+    complexity_csv_path.parent.mkdir(parents=True, exist_ok=True)
+    gecici_csv = complexity_csv_path.with_suffix(".csv.tmp")
+    guncel_df.to_csv(gecici_csv, index=False)
+    os.replace(gecici_csv, complexity_csv_path)
+    print(
+        f"ResNet-18 karmaşıklık ölçümü eklendi: params={total_params:,} | "
+        f"FLOP/gör={flops_per_image:,} | GPU hızı={throughput:.1f} gör/sn"
+    )
+    return guncel_df
+
+
+def plot_resnet_learning_curves(
+    history_df: pd.DataFrame,
+    fig_path: Path,
+    expected_seeds: Sequence[int] = RESNET_SEEDS,
+    expected_epochs: int = RESNET_FULL_EPOCHS,
+) -> bool:
+    """
+    Tam veri (shots == 'all') ResNet-18 koşularının epoch bazlı eğitim ve doğrulama kaybını
+    5 tohum ortalaması ± 1 örneklem standart sapması (ddof=1) bandıyla tek panelde çizer (PROTOCOL.md 9).
+    """
+    tam_df = history_df[
+        (history_df["shots"].astype(str) == "all") & (history_df["unit"].astype(str) == "epoch")
+    ].copy()
+    if len(tam_df) < len(expected_seeds) * int(expected_epochs):
+        return False
+
+    ozet = (
+        tam_df.groupby("step_or_epoch", as_index=False)
+        .agg(
+            train_mean=("train_loss", "mean"),
+            train_std=("train_loss", lambda s: float(np.std(s, ddof=1)) if len(s) > 1 else 0.0),
+            val_mean=("val_loss", "mean"),
+            val_std=("val_loss", lambda s: float(np.std(s, ddof=1)) if len(s) > 1 else 0.0),
+        )
+        .sort_values("step_or_epoch")
+    )
+
+    epochs = ozet["step_or_epoch"].to_numpy(dtype=np.int64)
+    tr_m = ozet["train_mean"].to_numpy(dtype=np.float64)
+    tr_s = ozet["train_std"].to_numpy(dtype=np.float64)
+    va_m = ozet["val_mean"].to_numpy(dtype=np.float64)
+    va_s = ozet["val_std"].to_numpy(dtype=np.float64)
+
+    fig, eksen = plt.subplots(figsize=(8.5, 5.2))
+    eksen.plot(epochs, tr_m, marker="o", linewidth=2.0, label="Eğitim Kaybı (5 tohum ort.)")
+    eksen.fill_between(epochs, tr_m - tr_s, tr_m + tr_s, alpha=0.20, label="Eğitim ±1 std")
+
+    eksen.plot(epochs, va_m, marker="s", linewidth=2.0, label="Doğrulama Kaybı (5 tohum ort.)")
+    eksen.fill_between(epochs, va_m - va_s, va_m + va_s, alpha=0.20, label="Doğrulama ±1 std")
+
+    eksen.set_title("ResNet-18 Öğrenme Eğrileri (Tam Veri, 224×224, 5 Tohum Ort. ± 1 Std)", fontsize=11)
+    eksen.set_xlabel("Epoch")
+    eksen.set_ylabel("Çapraz Entropi Kaybı (Cross-Entropy Loss)")
+    eksen.set_xticks(epochs)
+    eksen.grid(True, linestyle="--", alpha=0.4)
+    eksen.legend(loc="upper right")
+    fig.tight_layout()
+
+    fig_path.parent.mkdir(parents=True, exist_ok=True)
+    gecici_png = fig_path.with_name(fig_path.stem + "_tmp.png")
+    fig.savefig(gecici_png, dpi=150, bbox_inches="tight")
+    os.replace(gecici_png, fig_path)
+    plt.show()
+    plt.close(fig)
+    print(f"ResNet-18 öğrenme eğrileri kaydedildi: {fig_path}")
+    return True
+
+
+def build_resnet_run_specs(
+    seeds: Sequence[int] = RESNET_SEEDS,
+    shot_levels: Sequence[str] = RESNET_SHOT_LEVELS,
+    full_epochs: int = RESNET_FULL_EPOCHS,
+    fewshot_steps: int = RESNET_FEWSHOT_STEPS,
+    eval_every_steps: int = RESNET_EVAL_EVERY_STEPS,
+) -> list[dict[str, Any]]:
+    """ResNet-18 baseline için çalıştırılacak tüm (shots, seed) koşu tanımlarını sırayla oluşturur."""
+    gorevler: list[dict[str, Any]] = []
+    for shots in shot_levels:
+        shots_str = str(shots)
+        beklenen_gecmis = (
+            int(full_epochs)
+            if shots_str == "all"
+            else int(fewshot_steps) // int(eval_every_steps)
+        )
+        for s in seeds:
+            gorevler.append(
+                {
+                    "run_id": make_run_id(
+                        model=RESNET_MODEL_KEY,
+                        resolution=RESNET_RESOLUTION,
+                        split="random",
+                        shots=shots_str,
+                        classifier="finetune",
+                        seed=int(s),
+                    ),
+                    "shots": shots_str,
+                    "seed": int(s),
+                    "expected_hist_len": beklenen_gecmis,
+                }
+            )
+    return gorevler
+
+
+def prepare_uint8_224_ram_cache(
+    rgb_64_uint8: np.ndarray,
+    chunk_size: int = 1024,
+) -> np.ndarray:
+    """
+    Faz 2'deki resize_uint8_bicubic fonksiyonunu kullanarak 27000x64x64x3 uint8 dizisinden
+    yalnızca RAM'de tutulan 27000x224x224x3 uint8 dizisini (~3,79 GiB) oluşturur; diske yazmaz.
+    """
+    n_toplam = int(len(rgb_64_uint8))
+    arr_224 = np.empty((n_toplam, RESNET_RESOLUTION, RESNET_RESOLUTION, 3), dtype=np.uint8)
+    for bas in tqdm(
+        range(0, n_toplam, chunk_size),
+        desc="ResNet-18 için 224x224 uint8 RAM önbelleği hazırlanıyor",
+    ):
+        bitis = min(bas + chunk_size, n_toplam)
+        arr_224[bas:bitis] = resize_uint8_bicubic(
+            rgb_64_uint8[bas:bitis],
+            resolution=RESNET_RESOLUTION,
+        )
+    return arr_224
+
+
+def run_resnet18_baseline_suite(
+    rgb_uint8: np.ndarray | None,
+    index_df: pd.DataFrame | None,
+    random_test_idx: np.ndarray | None,
+    random_splits: Mapping[int, Mapping[str, np.ndarray]],
+    fewshot_random: Mapping[int, Mapping[str, np.ndarray]],
+    runs_csv_path: Path,
+    hist_csv_path: Path,
+    pred_dir: Path,
+    complexity_csv_path: Path,
+    curve_fig_path: Path,
+    run_specs: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[bool, pd.DataFrame | None, pd.DataFrame | None]:
+    """
+    ResNet-18 25 koşuluk temel çizgi deneyini koşu bazlı devam ettirme (resume) desteğiyle yürütür:
+    - Tamamlanmış koşular atlanır; yarım kalmış koşuların kalıntıları temizlenip baştan çalıştırılır.
+    - Bütün koşular diskte tamsa GPU veya RAM önbelleği gerektirmeden sonuçları yükler.
+    """
+    gorevler = list(run_specs) if run_specs is not None else build_resnet_run_specs()
+    test_satir_sayisi = int(len(random_test_idx)) if random_test_idx is not None else RANDOM_TEST_SIZE
+
+    eksik_gorevler = [
+        g
+        for g in gorevler
+        if not is_resnet_run_complete(
+            run_id=str(g["run_id"]),
+            expected_hist_len=int(g["expected_hist_len"]),
+            runs_csv_path=runs_csv_path,
+            hist_csv_path=hist_csv_path,
+            pred_dir=pred_dir,
+            expected_test_rows=test_satir_sayisi,
+            num_classes=len(CLASS_NAMES),
+        )
+    ]
+
+    if not eksik_gorevler:
+        print(f"=== ResNet-18 Baseline Tamamlanmış ({len(gorevler)}/{len(gorevler)} koşu diskte mevcut) ===")
+        runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+        hist_df = pd.read_csv(hist_csv_path, dtype={"run_id": str, "shots": str})
+        if not curve_fig_path.is_file():
+            plot_resnet_learning_curves(hist_df, curve_fig_path)
+        return True, runs_df, hist_df
+
+    if not torch.cuda.is_available():
+        print(
+            f"BİLGİ: GPU (CUDA) algılanmadı ve ResNet-18 koşuları yerel diskte tamamlanmamış "
+            f"({len(eksik_gorevler)}/{len(gorevler)} eksik).\n"
+            "ResNet-18 ince ayar eğitimi ve karmaşıklık ölçümü atlandı; sentetik birim testleri çalıştırılacaktır."
+        )
+        mevcut_runs = (
+            pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+            if runs_csv_path.is_file()
+            else None
+        )
+        mevcut_hist = (
+            pd.read_csv(hist_csv_path, dtype={"run_id": str, "shots": str})
+            if hist_csv_path.is_file()
+            else None
+        )
+        return False, mevcut_runs, mevcut_hist
+
+    if (
+        rgb_uint8 is None
+        or index_df is None
+        or random_test_idx is None
+        or not random_splits
+        or not fewshot_random
+    ):
+        raise RuntimeError(
+            "ResNet-18 eğitimi için RGB uint8 önbelleği ve splits/ dosyaları eksiksiz yüklü olmalıdır!"
+        )
+
+    device = torch.device("cuda")
+    all_labels = index_df["label"].to_numpy(dtype=np.int64)
+
+    # 1) complexity.csv içinde resnet18 satırı yoksa Faz 2 satırlarını koruyarak ekle
+    measure_resnet18_complexity(
+        rgb_uint8=rgb_uint8,
+        complexity_csv_path=complexity_csv_path,
+        device=device,
+    )
+
+    # 2) 27000 x 224 x 224 x 3 uint8 RAM önbelleğini bir kez hazırla (~3,79 GiB)
+    images_224_uint8 = prepare_uint8_224_ram_cache(rgb_uint8)
+
+    try:
+        tamamlanan_sayac = len(gorevler) - len(eksik_gorevler)
+        print(
+            f"\n=== ResNet-18 Baseline Başlatılıyor: {tamamlanan_sayac} tamamlanmış, "
+            f"{len(eksik_gorevler)} çalıştırılacak ==="
+        )
+
+        for sira_no, gorev in enumerate(gorevler, start=1):
+            run_id = str(gorev["run_id"])
+            shots_str = str(gorev["shots"])
+            seed_int = int(gorev["seed"])
+            beklenen_uzunluk = int(gorev["expected_hist_len"])
+
+            if is_resnet_run_complete(
+                run_id=run_id,
+                expected_hist_len=beklenen_uzunluk,
+                runs_csv_path=runs_csv_path,
+                hist_csv_path=hist_csv_path,
+                pred_dir=pred_dir,
+                expected_test_rows=len(random_test_idx),
+                num_classes=len(CLASS_NAMES),
+            ):
+                print(f"  [{sira_no:02d}/{len(gorevler):02d}] Atlandı (tam): {run_id}")
+                continue
+
+            # Yarım kalmış olası kalıntıları yalnızca bu run_id için temizle
+            clean_partial_resnet_run(
+                run_id=run_id,
+                runs_csv_path=runs_csv_path,
+                hist_csv_path=hist_csv_path,
+            )
+
+            egitim_idx = get_resnet_train_indices(
+                shots=shots_str,
+                seed=seed_int,
+                random_splits=random_splits,
+                fewshot_random=fewshot_random,
+            )
+            dogrulama_idx = np.asarray(random_splits[seed_int]["val"], dtype=np.int64)
+
+            run_row, run_hist_df, test_probs = train_resnet18_single_run(
+                shots=shots_str,
+                seed=seed_int,
+                images_224_uint8=images_224_uint8,
+                all_labels=all_labels,
+                train_idx=egitim_idx,
+                val_idx=dogrulama_idx,
+                test_idx=random_test_idx,
+                device=device,
+                pretrained=True,
+                num_classes=len(CLASS_NAMES),
+            )
+            save_resnet_run_outputs(
+                run_row=run_row,
+                run_hist_df=run_hist_df,
+                test_probs=test_probs,
+                runs_csv_path=runs_csv_path,
+                hist_csv_path=hist_csv_path,
+                pred_dir=pred_dir,
+            )
+            print(
+                f"  [{sira_no:02d}/{len(gorevler):02d}] Tamamlandı: {run_id} | "
+                f"{run_row['hparam_name']}={run_row['hparam_value']} | "
+                f"val_acc={run_row['val_acc']:.4f} | test_acc={run_row['test_acc']:.4f} | "
+                f"macro_f1={run_row['test_macro_f1']:.4f} | süre={run_row['train_time_s']:.1f} sn"
+            )
+    finally:
+        del images_224_uint8
+        gc.collect()
+
+    runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+    hist_df = pd.read_csv(hist_csv_path, dtype={"run_id": str, "shots": str})
+    plot_resnet_learning_curves(hist_df, curve_fig_path)
+    return True, runs_df, hist_df
 
 # %% [markdown]
 # ## 4. Önerilen yöntem
@@ -2285,6 +3377,50 @@ if COMPLEXITY_DF is not None:
 
 # %% [markdown]
 # ## 5. Eğitim
+#
+# Bu bölümde **Faz 3 — ResNet-18 tam ince ayar (baseline)** deneyinin 25 koşusu (`K ∈ {"all", "1", "5", "10", "100"}` × `seed ∈ {0..4}`, yalnızca rastgele bölme ve `224×224` çözünürlük) koşu bazlı devam ettirme (resume) desteğiyle çalıştırılır:
+# - `results/complexity.csv` tablosuna Faz 2 satırları korunarak `resnet18` (`224` px) satırı eklenir.
+# - `27000×224×224×3` `uint8` görüntüler çalışma süresince bir kez RAM'de hazırlanır; her koşu bittiği anda `predictions/{run_id}.npy` → `resnet_history.csv` → `runs.csv` sırasıyla atomik olarak diske yazılır.
+# - Tam veri koşuları tamamlandığında 5 tohum ortalaması ± 1 std öğrenme eğrileri `figures/resnet_ogrenme_egrileri.png` olarak kaydedilir.
+
+# %%
+# 5.1 ResNet-18 baseline 25 koşunun çalıştırılması, karmaşıklık kaydı ve öğrenme eğrileri (PROTOCOL.md 6, 9, 10, 12)
+
+RESNET_READY, ALL_RUNS_DF, RESNET_HISTORY_DF = run_resnet18_baseline_suite(
+    rgb_uint8=RGB_UINT8,
+    index_df=INDEX_DF,
+    random_test_idx=RANDOM_TEST_IDX,
+    random_splits=RANDOM_SPLITS,
+    fewshot_random=FEWSHOT_RANDOM,
+    runs_csv_path=RUNS_CSV_PATH,
+    hist_csv_path=RESNET_HISTORY_CSV_PATH,
+    pred_dir=PREDICTIONS_DIR,
+    complexity_csv_path=COMPLEXITY_CSV_PATH,
+    curve_fig_path=RESNET_CURVE_FIG_PATH,
+)
+
+if ALL_RUNS_DF is not None:
+    _rn_df = ALL_RUNS_DF[ALL_RUNS_DF["model"] == RESNET_MODEL_KEY].copy()
+    if len(_rn_df) > 0:
+        _rn_ozet = (
+            _rn_df.groupby("shots", as_index=False)
+            .agg(
+                kosu_sayisi=("seed", "count"),
+                test_acc_ort=("test_acc", "mean"),
+                test_acc_std=(
+                    "test_acc",
+                    lambda s: float(np.std(s, ddof=1)) if len(s) > 1 else 0.0,
+                ),
+                macro_f1_ort=("test_macro_f1", "mean"),
+                macro_f1_std=(
+                    "test_macro_f1",
+                    lambda s: float(np.std(s, ddof=1)) if len(s) > 1 else 0.0,
+                ),
+                ort_egitim_sn=("train_time_s", "mean"),
+            )
+        )
+        print("\n=== ResNet-18 Baseline Özet Tablosu (Rastgele Bölme, 224 px) ===")
+        print(_rn_ozet.to_string(index=False))
 
 # %% [markdown]
 # ## 6. Değerlendirme
@@ -2298,10 +3434,11 @@ if COMPLEXITY_DF is not None:
 # %% [markdown]
 # ## 9. Birim testleri
 #
-# Bu bölüm üç katmanlı doğrulama yapar:
-# 1. **Sentetik birim testleri:** Dosya veya GPU gerektirmeyen saf veri, bölme, coğrafi bloklama, few-shot, ön işleme (`resize_uint8_bicubic`, `preprocess_rgb_batch`) ve DINOv3 token havuzlama (`pool_dinov3_tokens`) fonksiyonlarını her ortamda `assert` ile doğrular.
+# Bu bölüm dört katmanlı doğrulama yapar:
+# 1. **Sentetik birim testleri (Grup 1–14):** Dosya veya GPU gerektirmeyen saf veri, bölme, coğrafi bloklama, few-shot, ön işleme, DINOv3 token havuzlama, öznitelik önbellek akışı ve ResNet-18 (mimari/parametreler, görüntü başına bağımsız veri artırma, CPU determinizmi, few-shot indeks birebirliği, koşu bazlı resume) testlerini her ortamda `assert` ile doğrular.
 # 2. **Gerçek veri protokol testleri (`PROTOCOL.md` Bölüm 11, madde 1–6):** `splits/` dosyaları mevcutsa veri ve bölme kurallarını gerçek çıktılar üzerinde denetler.
-# 3. **Öznitelik ve model protokol testleri (`PROTOCOL.md` Bölüm 11, madde 7–10):** 7 öznitelik matrisi ve `results/model_checks.json` mevcutsa matris şekillerini, sonluluğu (`NaN/Inf` yokluğu), tek görüntü determinizmini (`≤ 1e-5`), DINOv3 parametre eşitliğini ve Web/CLIP processor normalizasyon eşleşmesini `assert` ile doğrular.
+# 3. **Öznitelik ve model protokol testleri (`PROTOCOL.md` Bölüm 11, madde 7–10):** 7 öznitelik matrisi ve `results/model_checks.json` mevcutsa matris şekillerini, sonluluğu, determinizmi, DINOv3 parametre eşitliğini ve processor normalizasyon eşleşmesini doğrular.
+# 4. **ResNet-18 gerçek çıktı bütünlük testleri:** 25 koşunun tamamı mevcutsa `runs.csv`, `resnet_history.csv`, `predictions/resnet18_*.npy`, `complexity.csv` ve `resnet_ogrenme_egrileri.png` dosyalarını `assert` ile denetler.
 
 # %%
 # 9.1 Sentetik veri ve ön işleme birim testleri (GPU ve ham veri olmadan her ortamda çalışır)
@@ -2690,7 +3827,337 @@ def run_synthetic_unit_tests() -> None:
             assert hazir_3 is True and comp_3 is not None and len(comp_3) == 7
             assert yuklenen_modeller == [] and olculen_ciftler == [] and cikarilan_ciftler == []
 
-    print("BAŞARILI: Tüm sentetik birim testleri (9/9 grup: veri + ön işleme + havuzlama + önbellek akışı) hatasız geçti.")
+    # 10) ResNet-18 mimari şekli ve trainable_params == total_params == 11.181.642 kontrolü
+    rn_model = create_resnet18_classifier(num_classes=10, pretrained=False)
+    rn_cikti = rn_model(torch.zeros((4, 3, 224, 224), dtype=torch.float32))
+    assert rn_cikti.shape == (4, 10) and rn_cikti.dtype == torch.float32
+    rn_toplam = sum(p.numel() for p in rn_model.parameters())
+    rn_egitilebilir = sum(p.numel() for p in rn_model.parameters() if p.requires_grad)
+    assert rn_toplam == rn_egitilebilir == RESNET_EXPECTED_PARAMS
+    del rn_model, rn_cikti
+
+    # 11) Görüntü başına bağımsız veri artırma: şekil, 8 dik açı izometrisi (D4 grubu) ve batch içi çeşitlilik
+    asimetrik_ornek = torch.arange(3 * 8 * 8, dtype=torch.float32).reshape(1, 3, 8, 8)
+    # D4 dihedral grubunun 8 tekil izometrisi (hflip x {0, 90, 180, 270}; vflip = hflip + 180° bu 8'linin içindedir)
+    gecerli_izometriler: list[torch.Tensor] = []
+    for hf in (False, True):
+        baz_t = torch.flip(asimetrik_ornek, dims=[3]) if hf else asimetrik_ornek.clone()
+        for rk in range(4):
+            gecerli_izometriler.append(torch.rot90(baz_t, k=rk, dims=[2, 3]).squeeze(0))
+    assert len(gecerli_izometriler) == 8
+    for idx_i in range(8):
+        for idx_j in range(idx_i + 1, 8):
+            assert not torch.equal(gecerli_izometriler[idx_i], gecerli_izometriler[idx_j])
+
+    yigin_64 = asimetrik_ornek.repeat(64, 1, 1, 1)
+    etiket_64 = np.arange(64, dtype=np.int64)
+    etiket_kopya = etiket_64.copy()
+    aug_test_gen = torch.Generator(device="cpu").manual_seed(2026)
+    artirilmis_64 = augment_satellite_batch(yigin_64, aug_test_gen)
+    assert artirilmis_64.shape == (64, 3, 8, 8) and artirilmis_64.dtype == torch.float32
+    assert np.array_equal(etiket_64, etiket_kopya), "Veri artırma etiketleri değiştirmemelidir!"
+
+    gorulen_simetriler: set[int] = set()
+    for ornek_i in range(64):
+        eslesen_simetriler = [
+            sim_id
+            for sim_id, referans in enumerate(gecerli_izometriler)
+            if torch.equal(artirilmis_64[ornek_i], referans)
+        ]
+        assert len(eslesen_simetriler) == 1, (
+            "Üretilen dönüşüm 4 dik açı döndürmesi + yatay/dikey çevirme kümesinin dışına çıktı!"
+        )
+        gorulen_simetriler.add(eslesen_simetriler[0])
+    assert len(gorulen_simetriler) >= 4, (
+        f"Batch içinde görüntü başına bağımsız dönüşüm uygulanmadı (farklı dönüşüm sayısı={len(gorulen_simetriler)})!"
+    )
+
+    # 12) CPU determinizm testi: aynı seed ile iki kısa ResNet-18 eğitimi birebir aynı kayıp dizisini verir
+    rng_rn = np.random.default_rng(99)
+    kucuk_img_224 = rng_rn.integers(0, 256, size=(12, 224, 224, 3), dtype=np.uint8)
+    kucuk_etiketler = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1], dtype=np.int64)
+    k_tr = np.arange(0, 8, dtype=np.int64)
+    k_va = np.array([8, 9], dtype=np.int64)
+    k_te = np.array([10, 11], dtype=np.int64)
+
+    satir_d1, gecmis_d1, olasilik_d1 = train_resnet18_single_run(
+        shots="1",
+        seed=3,
+        images_224_uint8=kucuk_img_224,
+        all_labels=kucuk_etiketler,
+        train_idx=k_tr,
+        val_idx=k_va,
+        test_idx=k_te,
+        device=torch.device("cpu"),
+        pretrained=False,
+        num_classes=10,
+        batch_size=4,
+        fewshot_steps=4,
+        eval_every_steps=2,
+    )
+    satir_d2, gecmis_d2, olasilik_d2 = train_resnet18_single_run(
+        shots="1",
+        seed=3,
+        images_224_uint8=kucuk_img_224,
+        all_labels=kucuk_etiketler,
+        train_idx=k_tr,
+        val_idx=k_va,
+        test_idx=k_te,
+        device=torch.device("cpu"),
+        pretrained=False,
+        num_classes=10,
+        batch_size=4,
+        fewshot_steps=4,
+        eval_every_steps=2,
+    )
+    _, gecmis_farkli, _ = train_resnet18_single_run(
+        shots="1",
+        seed=4,
+        images_224_uint8=kucuk_img_224,
+        all_labels=kucuk_etiketler,
+        train_idx=k_tr,
+        val_idx=k_va,
+        test_idx=k_te,
+        device=torch.device("cpu"),
+        pretrained=False,
+        num_classes=10,
+        batch_size=4,
+        fewshot_steps=4,
+        eval_every_steps=2,
+    )
+    assert gecmis_d1["step_or_epoch"].tolist() == [2, 4], "0. adımda doğrulama yapılmamalıdır!"
+    assert np.allclose(gecmis_d1["train_loss"], gecmis_d2["train_loss"], atol=1e-6), (
+        "Aynı seed ile eğitim kayıp dizisi deterministik değil!"
+    )
+    assert np.allclose(gecmis_d1["val_loss"], gecmis_d2["val_loss"], atol=1e-6), (
+        "Aynı seed ile doğrulama kayıp dizisi deterministik değil!"
+    )
+    assert np.allclose(olasilik_d1, olasilik_d2, atol=1e-6)
+    assert not np.allclose(gecmis_d1["train_loss"], gecmis_farkli["train_loss"], atol=1e-6)
+    assert satir_d1["feature_dim"] == 512 and pd.isna(satir_d1["converged"])
+    assert 0.0 <= satir_d1["test_acc"] <= 1.0
+
+    # 13) Few-shot eğitim kümesinin splits/fewshot_random_seed{s}.json ile birebir eşleşmesi
+    sahte_rnd_splits = {0: {"train": np.array([10, 20, 30], dtype=np.int64), "val": np.array([40], dtype=np.int64)}}
+    sahte_fs_splits = {0: {"1": np.array([10], dtype=np.int64), "5": np.array([10, 20], dtype=np.int64)}}
+    assert np.array_equal(get_resnet_train_indices("all", 0, sahte_rnd_splits, sahte_fs_splits), np.array([10, 20, 30]))
+    assert np.array_equal(get_resnet_train_indices("5", 0, sahte_rnd_splits, sahte_fs_splits), np.array([10, 20]))
+
+    if RANDOM_SPLITS and FEWSHOT_RANDOM:
+        for s_kontrol in RESNET_SEEDS:
+            disk_rnd_tr = np.asarray(
+                json.loads((SPLITS_DIR / f"random_seed{s_kontrol}.json").read_text(encoding="utf-8"))["train"],
+                dtype=np.int64,
+            )
+            assert np.array_equal(
+                get_resnet_train_indices("all", s_kontrol, RANDOM_SPLITS, FEWSHOT_RANDOM),
+                disk_rnd_tr,
+            )
+            disk_fs = json.loads(
+                (SPLITS_DIR / f"fewshot_random_seed{s_kontrol}.json").read_text(encoding="utf-8")
+            )
+            for k_str in ("1", "5", "10", "100"):
+                assert np.array_equal(
+                    get_resnet_train_indices(k_str, s_kontrol, RANDOM_SPLITS, FEWSHOT_RANDOM),
+                    np.asarray(disk_fs[k_str], dtype=np.int64),
+                ), f"Seed {s_kontrol}, K={k_str} eğitim seti fewshot JSON ile eşleşmiyor!"
+
+    # 14) ResNet-18 koşu bazlı devam ettirme (resume), yarım koşu temizliği ve diğer run_id'leri koruma testi
+    calisan_run_idler: list[str] = []
+
+    def _sahte_rn_egitim(
+        shots: str,
+        seed: int,
+        images_224_uint8: np.ndarray,
+        all_labels: np.ndarray,
+        train_idx: np.ndarray,
+        val_idx: np.ndarray,
+        test_idx: np.ndarray,
+        device: torch.device,
+        pretrained: bool = True,
+        num_classes: int = 10,
+        **_: Any,
+    ) -> tuple[dict[str, Any], pd.DataFrame, np.ndarray]:
+        rid = make_run_id("resnet18", 224, "random", str(shots), "finetune", int(seed))
+        calisan_run_idler.append(rid)
+        n_te = len(test_idx)
+        olasilik = np.full((n_te, num_classes), 1.0 / num_classes, dtype=np.float32)
+        birim = "epoch" if str(shots) == "all" else "step"
+        adimlar = [1, 2] if str(shots) == "all" else [50, 100]
+        hist = pd.DataFrame(
+            [
+                {
+                    "run_id": rid,
+                    "shots": str(shots),
+                    "seed": int(seed),
+                    "unit": birim,
+                    "step_or_epoch": st,
+                    "train_loss": 0.5,
+                    "train_acc": 0.8,
+                    "val_loss": 0.4,
+                    "val_acc": 0.85,
+                    "is_best": bool(st == adimlar[-1]),
+                }
+                for st in adimlar
+            ],
+            columns=RESNET_HISTORY_COLUMNS,
+        )
+        satir = {
+            "run_id": rid,
+            "experiment": "E1" if str(shots) == "all" else "E2",
+            "split": "random",
+            "model": "resnet18",
+            "resolution": 224,
+            "shots": str(shots),
+            "classifier": "finetune",
+            "seed": int(seed),
+            "hparam_name": "best_epoch" if str(shots) == "all" else "best_step",
+            "hparam_value": adimlar[-1],
+            "n_train": len(train_idx),
+            "feature_dim": 512,
+            "val_acc": 0.85,
+            "test_acc": 0.84,
+            "test_macro_f1": 0.83,
+            "train_time_s": 1.2,
+            "infer_time_s": 0.1,
+            "converged": np.nan,
+        }
+        return satir, hist, olasilik
+
+    with tempfile.TemporaryDirectory() as rn_tmp_str:
+        rn_tmp = Path(rn_tmp_str)
+        t_runs_csv = rn_tmp / "runs.csv"
+        t_hist_csv = rn_tmp / "resnet_history.csv"
+        t_pred_dir = rn_tmp / "predictions"
+        t_comp_csv = rn_tmp / "complexity.csv"
+        t_fig_png = rn_tmp / "egri.png"
+
+        kucuk_gorevler = [
+            {
+                "run_id": make_run_id("resnet18", 224, "random", "all", "finetune", 0),
+                "shots": "all",
+                "seed": 0,
+                "expected_hist_len": 2,
+            },
+            {
+                "run_id": make_run_id("resnet18", 224, "random", "1", "finetune", 0),
+                "shots": "1",
+                "seed": 0,
+                "expected_hist_len": 2,
+            },
+            {
+                "run_id": make_run_id("resnet18", 224, "random", "1", "finetune", 1),
+                "shots": "1",
+                "seed": 1,
+                "expected_hist_len": 2,
+            },
+        ]
+
+        sahte_idx_df = pd.DataFrame({"index": np.arange(12), "label": kucuk_etiketler})
+        sahte_r_splits = {
+            0: {"train": np.arange(0, 8, dtype=np.int64), "val": np.array([8, 9], dtype=np.int64)},
+            1: {"train": np.arange(0, 8, dtype=np.int64), "val": np.array([8, 9], dtype=np.int64)},
+        }
+        sahte_fs_map = {
+            0: {"1": np.array([0, 1, 2, 3], dtype=np.int64)},
+            1: {"1": np.array([4, 5, 6, 7], dtype=np.int64)},
+        }
+        sahte_test_idx = np.array([10, 11], dtype=np.int64)
+
+        # Başka bir modele (Faz 4 LP) ait satır runs.csv'ye önceden konur -> kesinlikle korunmalıdır
+        faz4_satir = {
+            "run_id": "dinov3_sat_r224_random_kall_lp_s0",
+            "experiment": "E1",
+            "split": "random",
+            "model": "dinov3_sat",
+            "resolution": 224,
+            "shots": "all",
+            "classifier": "lp",
+            "seed": 0,
+            "hparam_name": "lambda",
+            "hparam_value": 1e-3,
+            "n_train": 18900,
+            "feature_dim": 2048,
+            "val_acc": 0.98,
+            "test_acc": 0.98,
+            "test_macro_f1": 0.98,
+            "train_time_s": 0.5,
+            "infer_time_s": 0.01,
+            "converged": True,
+        }
+        pd.DataFrame([faz4_satir], columns=RUNS_COLUMNS).to_csv(t_runs_csv, index=False)
+
+        # 1. görev eksiksiz kaydedilir
+        tam_satir, tam_hist, tam_prob = _sahte_rn_egitim(
+            "all", 0, kucuk_img_224, kucuk_etiketler, sahte_r_splits[0]["train"], sahte_r_splits[0]["val"], sahte_test_idx, torch.device("cpu")
+        )
+        save_resnet_run_outputs(tam_satir, tam_hist, tam_prob, t_runs_csv, t_hist_csv, t_pred_dir)
+
+        # 2. görev YARIM/TUTARSIZ bırakılır: history yazılmış ama predictions/.npy yok!
+        _, yarim_hist, _ = _sahte_rn_egitim(
+            "1", 0, kucuk_img_224, kucuk_etiketler, sahte_fs_map[0]["1"], sahte_r_splits[0]["val"], sahte_test_idx, torch.device("cpu")
+        )
+        pd.concat([pd.read_csv(t_hist_csv, dtype={"shots": str}), yarim_hist], ignore_index=True).to_csv(
+            t_hist_csv, index=False
+        )
+        calisan_run_idler.clear()
+
+        with (
+            patch.dict(
+                globals(),
+                {
+                    "train_resnet18_single_run": _sahte_rn_egitim,
+                    "measure_resnet18_complexity": lambda **_: pd.DataFrame(columns=COMPLEXITY_COLUMNS),
+                    "prepare_uint8_224_ram_cache": lambda arr, **_: np.zeros((len(arr), 224, 224, 3), dtype=np.uint8),
+                },
+            ),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "empty_cache", return_value=None),
+            contextlib.redirect_stdout(_io.StringIO()),
+        ):
+            # İlk devam ettirme: yalnızca yarım görev (1, s0) ve eksik görev (1, s1) çalışmalıdır
+            r_tamam_1, r_df_1, h_df_1 = run_resnet18_baseline_suite(
+                rgb_uint8=np.zeros((12, 64, 64, 3), dtype=np.uint8),
+                index_df=sahte_idx_df,
+                random_test_idx=sahte_test_idx,
+                random_splits=sahte_r_splits,
+                fewshot_random=sahte_fs_map,
+                runs_csv_path=t_runs_csv,
+                hist_csv_path=t_hist_csv,
+                pred_dir=t_pred_dir,
+                complexity_csv_path=t_comp_csv,
+                curve_fig_path=t_fig_png,
+                run_specs=kucuk_gorevler,
+            )
+            assert r_tamam_1 is True and r_df_1 is not None and h_df_1 is not None
+            assert calisan_run_idler == [
+                kucuk_gorevler[1]["run_id"],
+                kucuk_gorevler[2]["run_id"],
+            ], f"Yalnızca yarım ve eksik koşular çalışmalıydı: {calisan_run_idler}"
+            assert len(r_df_1) == 4, f"Faz 4 satırı + 3 ResNet satırı = 4 olmalıydı: {len(r_df_1)}"
+            assert "dinov3_sat_r224_random_kall_lp_s0" in set(r_df_1["run_id"].tolist())
+            assert len(h_df_1) == 6, f"Yarım koşunun eski history satırları temizlenip toplam 6 satır olmalıydı: {len(h_df_1)}"
+
+            # İkinci çalıştırma: tamamı bittiği için hiçbir koşu çalışmamalıdır
+            calisan_run_idler.clear()
+            r_tamam_2, _, _ = run_resnet18_baseline_suite(
+                rgb_uint8=None,
+                index_df=sahte_idx_df,
+                random_test_idx=sahte_test_idx,
+                random_splits=sahte_r_splits,
+                fewshot_random=sahte_fs_map,
+                runs_csv_path=t_runs_csv,
+                hist_csv_path=t_hist_csv,
+                pred_dir=t_pred_dir,
+                complexity_csv_path=t_comp_csv,
+                curve_fig_path=t_fig_png,
+                run_specs=kucuk_gorevler,
+            )
+            assert r_tamam_2 is True and calisan_run_idler == []
+
+    print(
+        "BAŞARILI: Tüm sentetik birim testleri (14/14 grup: veri + ön işleme + havuzlama + ResNet-18 + resume) hatasız geçti."
+    )
 
 
 run_synthetic_unit_tests()
@@ -2901,6 +4368,78 @@ else:
     print(
         "BİLGİ: Öznitelik matrisleri (features/*.npy) yerel diskte bulunmadığı için "
         "gerçek öznitelik protokol testleri atlandı; Kaggle koşusunda otomatik çalışacaktır."
+    )
+
+
+def run_resnet_real_output_tests(
+    runs_csv_path: Path,
+    hist_csv_path: Path,
+    pred_dir: Path,
+    complexity_csv_path: Path,
+    curve_fig_path: Path,
+) -> None:
+    """25 ResNet-18 koşusu tamamlandığında tüm çıktı dosyalarının protokol bütünlüğünü doğrular."""
+    beklenen_gorevler = build_resnet_run_specs()
+    runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+    hist_df = pd.read_csv(hist_csv_path, dtype={"run_id": str, "shots": str})
+
+    for gorev in beklenen_gorevler:
+        rid = str(gorev["run_id"])
+        assert is_resnet_run_complete(
+            run_id=rid,
+            expected_hist_len=int(gorev["expected_hist_len"]),
+            runs_csv_path=runs_csv_path,
+            hist_csv_path=hist_csv_path,
+            pred_dir=pred_dir,
+            expected_test_rows=RANDOM_TEST_SIZE,
+            num_classes=len(CLASS_NAMES),
+        ), f"ResNet-18 koşu çıktısı eksik veya bozuk: {rid}"
+
+        satir = runs_df[runs_df["run_id"] == rid].iloc[0]
+        assert int(satir["feature_dim"]) == RESNET_FEATURE_DIM
+        assert pd.isna(satir["converged"]), f"{rid} için converged boş/NaN olmalıdır!"
+        for m_sutun in ("val_acc", "test_acc", "test_macro_f1"):
+            deger = float(satir[m_sutun])
+            assert 0.0 <= deger <= 1.0, f"{rid} {m_sutun} [0, 1] aralığında değil: {deger}"
+
+    assert len(hist_df[hist_df["run_id"].str.startswith("resnet18_")]) == 5 * 15 + 20 * 10
+    assert curve_fig_path.is_file(), f"Öğrenme eğrisi görseli eksik: {curve_fig_path}"
+
+    if complexity_csv_path.is_file():
+        comp_df = pd.read_csv(complexity_csv_path)
+        rn_comp = comp_df[
+            (comp_df["model"].astype(str) == RESNET_MODEL_KEY)
+            & (comp_df["resolution"].astype(int) == RESNET_RESOLUTION)
+        ]
+        assert len(rn_comp) == 1, "complexity.csv içinde resnet18 satırı eksik!"
+        assert int(rn_comp.iloc[0]["total_params"]) == RESNET_EXPECTED_PARAMS
+        assert int(rn_comp.iloc[0]["trainable_params"]) == RESNET_EXPECTED_PARAMS
+        assert len(comp_df) >= 8, "complexity.csv içinde Faz 2 satırları korunmamış!"
+
+    print("BAŞARILI: Gerçek ResNet-18 baseline çıktıları (25/25 koşu + karmaşıklık + grafik) doğrulandı.")
+
+
+if RUNS_CSV_PATH.is_file() and RESNET_HISTORY_CSV_PATH.is_file() and all(
+    is_resnet_run_complete(
+        run_id=str(g["run_id"]),
+        expected_hist_len=int(g["expected_hist_len"]),
+        runs_csv_path=RUNS_CSV_PATH,
+        hist_csv_path=RESNET_HISTORY_CSV_PATH,
+        pred_dir=PREDICTIONS_DIR,
+    )
+    for g in build_resnet_run_specs()
+):
+    run_resnet_real_output_tests(
+        runs_csv_path=RUNS_CSV_PATH,
+        hist_csv_path=RESNET_HISTORY_CSV_PATH,
+        pred_dir=PREDICTIONS_DIR,
+        complexity_csv_path=COMPLEXITY_CSV_PATH,
+        curve_fig_path=RESNET_CURVE_FIG_PATH,
+    )
+else:
+    print(
+        "BİLGİ: ResNet-18 25 koşu çıktıları yerel diskte henüz tamamlanmadığı için "
+        "gerçek ResNet çıktı testleri atlandı; Kaggle koşusunda otomatik çalışacaktır."
     )
 
 # %% [markdown]
