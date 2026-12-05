@@ -1,0 +1,94 @@
+{
+  "protocol_version": "v1.4",
+  "models": {
+    "dinov3_sat": {
+      "hf_id": "facebook/dinov3-vitl16-pretrain-sat493m",
+      "arch": "dinov3",
+      "total_params": 303129600,
+      "trainable_params": 0,
+      "num_register_tokens": 4,
+      "processor_mean": [
+        0.43,
+        0.411,
+        0.296
+      ],
+      "processor_std": [
+        0.213,
+        0.156,
+        0.143
+      ],
+      "protocol_mean": [
+        0.43,
+        0.411,
+        0.296
+      ],
+      "protocol_std": [
+        0.213,
+        0.156,
+        0.143
+      ],
+      "processor_matches_protocol": true,
+      "single_image_max_abs_diff": 0.0
+    },
+    "dinov3_web": {
+      "hf_id": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+      "arch": "dinov3",
+      "total_params": 303129600,
+      "trainable_params": 0,
+      "num_register_tokens": 4,
+      "processor_mean": [
+        0.485,
+        0.456,
+        0.406
+      ],
+      "processor_std": [
+        0.229,
+        0.224,
+        0.225
+      ],
+      "protocol_mean": [
+        0.485,
+        0.456,
+        0.406
+      ],
+      "protocol_std": [
+        0.229,
+        0.224,
+        0.225
+      ],
+      "processor_matches_protocol": true,
+      "single_image_max_abs_diff": 0.0
+    },
+    "clip": {
+      "hf_id": "openai/clip-vit-large-patch14",
+      "arch": "clip",
+      "total_params": 303179776,
+      "trainable_params": 0,
+      "num_register_tokens": 0,
+      "processor_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "processor_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "protocol_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "protocol_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "processor_matches_protocol": true,
+      "single_image_max_abs_diff": 0.0
+    }
+  },
+  "dinov3_params_equal": true,
+  "updated_at_utc": "2026-12-05T16:44:06.133162+00:00"
+}
