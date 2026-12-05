@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Proje: büyük dosyalar ve gizli bilgiler
+data/
+cache/
+features/
+*.npz
+*.pt
+*.pth
+*.safetensors
+.env
+hf_token*
