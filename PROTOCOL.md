@@ -1,0 +1,359 @@
+# Deney Protokolü
+
+**Proje:** Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
+**Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
+**Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
+**Sürüm:** v1.1 (5 Aralık 2026)
+
+> Bu belge, kod yazılmadan önce sabitlenen bütün deney kararlarını içerir ve kodun tek doğruluk kaynağıdır. Deneyler başladıktan sonra bir karar değişirse, değişiklik en alttaki **Değişiklik Günlüğü**ne tarihiyle ve gerekçesiyle yazılır. **Test sonuçlarına bakarak karar değiştirmek yasaktır.**
+
+---
+
+## 0. Kodlama kuralları (bu belgeyi uygulayan herkes ve kodlama ajanı için)
+
+1. Bu belgedeki her sayı, aralık, sıra ve kural **birebir** uygulanır. Belgede tanımlı olmayan bir karar gerekirse kod yazılmaz; karar sorulur.
+2. Bir adım yapılamıyorsa (dosya yok, erişim yok, sayı tutmuyor) **sessizce geçici çözüm üretilmez**: çalışma durur, sorun raporlanır.
+3. Test seti yalnızca, hiperparametreler doğrulama setinde seçildikten sonra, **koşu başına tek bir kez** kullanılır.
+4. Token, şifre ya da kişisel yol koda yazılmaz. Hugging Face token'ı Kaggle'da `UserSecretsClient().get_secret("HF_TOKEN")`, diğer ortamlarda `HF_TOKEN` ortam değişkeninden okunur.
+5. Bütün yollar notebook'un başındaki tek bir yapılandırma hücresinde tanımlanır. Kaggle algılanırsa `/kaggle/working`, değilse notebook'un bulunduğu klasör kullanılır.
+6. Hesaplanmış her ara ürün (bölmeler, öznitelikler, tahminler) diske kaydedilir. Notebook, kayıtlı dosya varsa onu yükler, yoksa hesaplar.
+7. Her sonuç satırı, onu üreten koşulu (model, çözünürlük, bölme, etiket düzeyi, sınıflandırıcı, seed, seçilen hiperparametre) eksiksiz taşır.
+
+---
+
+## 1. Araştırma sorusu
+
+Mimari ve parametre sayısı birebir aynı tutulduğunda, uydu görüntüleriyle ön eğitilmiş DINOv3 (SAT-493M), web görüntüleriyle ön eğitilmiş ikizine (LVD-1689M) kıyasla EuroSAT arazi örtüsü sınıflandırmasında ne kadar üstünlük sağlar? Bu üstünlük etiket sayısına, giriş çözünürlüğüne ve veri bölme yöntemine göre nasıl değişir?
+
+**Kontrollü değişken:** Yalnızca ön eğitim verisi. Mimari (ViT-L/16), parametre sayısı (~300M), sınıflandırıcı, veri bölmesi, ön işleme adımları ve hassasiyet (fp32) iki modelde aynıdır. Normalizasyon değerleri, her modelin kendi ön eğitim verisine ait olduğu için farklıdır (bkz. 4.2).
+
+---
+
+## 2. Hipotezler
+
+| Kod | Hipotez | Test edildiği koşul |
+|---|---|---|
+| **H₁** | Tam veride DINOv3-SAT, DINOv3-Web'den daha yüksek test doğruluğu verir: Δ = Acc(SAT) − Acc(Web) > 0 | E1: rastgele bölme, 224 px, tüm eğitim verisi, **linear probe** (kNN ikincil olarak raporlanır) |
+| **H₂** | SAT'ın avantajı etiket sayısı azaldıkça büyür: Δ(K=1) − Δ(tümü) > 0 | E2: rastgele bölme, 224 px, **linear probe** |
+| **H₃** | Coğrafi bölmede her modelin test doğruluğu rastgele bölmedekinden düşüktür | E4: 224 px, tam veri, linear probe |
+
+**Keşifsel soru (yönlü hipotez yok):** SAT'ın avantajı giriş çözünürlüğüne (64 / 128 / 224 px) göre nasıl değişir? Gerekçe: SAT-493M 0,6 m/piksel, EuroSAT 10 m/piksel çözünürlüktedir; bu ölçek farkının etkisinin yönü önceden bilinmiyor.
+
+Hipotezlerin desteklenmemesi de geçerli bir sonuçtur ve raporda aynı ciddiyetle tartışılır. Birden fazla karşılaştırma yapıldığı için hipotez dışındaki bütün karşılaştırmalar **keşifsel** olarak etiketlenir.
+
+---
+
+## 3. Veri
+
+### 3.1 Veri seti ve kaynak
+- **Kaynak:** Zenodo, DOI 10.5281/zenodo.7711810 (sürüm v2).
+  - `EuroSAT_RGB.zip` (~95 MB): 27.000 JPEG, 64×64, 3 kanal. **Bütün deneylerde kullanılan görüntüler.**
+  - `EuroSAT_MS.zip` (~2,1 GB): 13 bantlı GeoTIFF'ler. **Yalnızca coğrafi koordinat okumak için kullanılır**, piksel içeriği kullanılmaz.
+- **Uydu ve çözünürlük:** Sentinel-2, 10 m/piksel.
+- **Lisans:** Zenodo kaydı MIT olarak listelenir; Copernicus Sentinel veri koşulları da geçerlidir. Notebook indirdiği kaydın lisans bilgisini raporlar.
+- **Sınıflar ve etiketler (alfabetik, sabit):**
+
+| Etiket | Sınıf | Beklenen görüntü sayısı |
+|---|---|---|
+| 0 | AnnualCrop | 3000 |
+| 1 | Forest | 3000 |
+| 2 | HerbaceousVegetation | 3000 |
+| 3 | Highway | 2500 |
+| 4 | Industrial | 2500 |
+| 5 | Pasture | 2000 |
+| 6 | PermanentCrop | 2500 |
+| 7 | Residential | 3000 |
+| 8 | River | 2500 |
+| 9 | SeaLake | 3000 |
+| | **Toplam** | **27000** |
+
+Sayılar yüklemeden sonra doğrulanır; tutmazsa çalışma durur.
+
+### 3.2 Kanonik sıra
+Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce etiket (0→9), sonra dosya adındaki sayı (ör. `AnnualCrop_1.jpg`, `AnnualCrop_2.jpg`, …) **sayısal olarak** artan. Bütün bölmeler, öznitelik matrisleri ve tahminler bu indeksle saklanır. Dosya adı ↔ indeks tablosu `splits/index.csv` olarak kaydedilir.
+
+### 3.3 Rastgele bölme (ana bölme)
+1. **Test seti (sabit):**
+   `train_test_split(all_idx, test_size=4050, stratify=y, random_state=42)` → 4.050 görüntü. **Bütün seed'lerde ve bütün deneylerde aynıdır.**
+2. **Eğitim/doğrulama (seed başına):** Kalan 22.950 görüntüden
+   `train_test_split(rest_idx, test_size=4050, stratify=y_rest, random_state=seed)` → 18.900 eğitim / 4.050 doğrulama.
+3. Beklenen sınıf başına sayılar: test ve doğrulamada 3000'lik sınıflar için 450, 2500'lük sınıflar için 375, 2000'lik sınıf için 300. Bu sayılar testle doğrulanır.
+
+### 3.4 Coğrafi bölme (yalnızca E4)
+1. **Koordinatlar:** Her MS GeoTIFF'in merkez pikselinin koordinatı, dosyanın kendi koordinat sisteminden WGS84 enlem/boylama dönüştürülür (`rasterio` + `pyproj`).
+2. **Eşleştirme:** RGB ve MS dosyaları **dosya adının uzantısız kısmıyla** eşleştirilir (`AnnualCrop_1.jpg` ↔ `AnnualCrop_1.tif`).
+   - Eşleşen sayı raporlanır.
+   - **Eşleşmeyen ya da koordinatı okunamayan görüntüler E4'ten çıkarılır** (diğer deneyler etkilenmez); sayıları raporlanır.
+   - Eşleşmeyen oranı %1'i aşarsa çalışma durur ve karar sorulur.
+3. **Bloklar:** Enlem ve boylam 0,5°'lik ızgaraya bölünür; blok kimliği `(floor(lat/0.5), floor(lon/0.5))`. Blok sayısı ve blok başına görüntü dağılımı raporlanır.
+4. **Test seti (sabit):** Blok kimlikleri sıralanır, `np.random.default_rng(42).permutation` ile karıştırılır. Bloklar bu sırayla test setine eklenir; toplam test görüntüsü **ilk kez E4 verisinin %15'ine ulaştığında veya geçtiğinde** durulur.
+5. **Eğitim/doğrulama (seed başına):** Kalan bloklar `np.random.default_rng(seed)` ile karıştırılır; aynı kuralla ~%15'lik (E4 verisine göre) doğrulama seti ayrılır, gerisi eğitimdir.
+6. **Sınıf kapsama kuralı:** Her kümede (eğitim, doğrulama, test) **her sınıftan en az 50 görüntü** bulunmalıdır. Sağlanmazsa test için `42, 43, 44, …`; doğrulama için `seed + 100, seed + 200, …` sırasıyla yeniden denenir. Kullanılan nihai seed kaydedilir.
+7. **Kural:** Bir blok yalnızca tek bir kümede bulunabilir (testle doğrulanır).
+8. Her kümenin sınıf dağılımı tabloyla raporlanır.
+
+> Rastgele ve coğrafi bölmenin test setleri farklı görüntülerden oluşur. H₃ karşılaştırması iki bölmenin kendi test setleri üzerinden yapılır; bu fark raporda açıkça belirtilir.
+
+### 3.5 Few-shot örnek seçimi
+- **Etiket düzeyleri:** sınıf başına K ∈ {1, 5, 10, 100} ve "tümü" (bütün eğitim seti).
+- **İç içe seçim:** Her seed ve her sınıf için, o seed'in eğitim setindeki sınıf indeksleri `np.random.default_rng(seed)` ile **bir kez** karıştırılır (sınıflar 0→9 sırasıyla işlenir); K-shot seti her sınıfın **ilk K** elemanıdır. Böylece 1 ⊂ 5 ⊂ 10 ⊂ 100 olur ve düzeyler arası karşılaştırma örnek şansından daha az etkilenir.
+- Doğrulama ve test setleri etiket düzeyinden bağımsızdır, değişmez.
+- Seçilen indeksler `splits/` altına kaydedilir; bütün modeller **aynı** örneklerle değerlendirilir.
+
+### 3.6 Seed'ler
+| Kullanım | Seed'ler |
+|---|---|
+| Dondurulmuş öznitelik deneyleri (E1–E4: SAT, Web, CLIP) | `0, 1, 2, 3, 4, 5, 6, 7, 8, 9` (10 seed) |
+| ResNet-18 baseline | `0, 1, 2, 3, 4` (5 seed) |
+| Sabit test seti | `42` |
+| Bootstrap | `12345` |
+| t-SNE | `0` |
+
+**Gerekçe:** Dondurulmuş özniteliklerle her koşu saniyeler sürer; 1-shot sonuçları örnek seçimine çok duyarlı olduğu için 10 seed kullanılır. ResNet-18 ince ayarı daha pahalı olduğu için 5 seed kullanılır. Her iki sayı da yönergedeki "≥ 3 tohum" şartını karşılar.
+
+---
+
+## 4. Modeller
+
+| Model | Kimlik | Ön eğitim verisi | Kullanım |
+|---|---|---|---|
+| **DINOv3-SAT** | `facebook/dinov3-vitl16-pretrain-sat493m` | SAT-493M: 493M Maxar RGB görüntüsü, 0,6 m | Dondurulmuş öznitelik |
+| **DINOv3-Web** | `facebook/dinov3-vitl16-pretrain-lvd1689m` | LVD-1689M: 1,69 milyar web görüntüsü | Dondurulmuş öznitelik |
+| **CLIP ViT-L/14** | `openai/clip-vit-large-patch14` | İnternet görüntü–metin çiftleri | Dondurulmuş öznitelik (referans) |
+| **ResNet-18** | `torchvision.models.resnet18(weights="IMAGENET1K_V1")` | ImageNet-1K | Tam ince ayar (baseline) |
+
+- DINOv3 modelleri `transformers` (≥ 4.56) ile `AutoModel.from_pretrained` kullanılarak yüklenir.
+- İki DINOv3 modelinin parametre sayısı çalışma zamanında yazdırılır ve **eşit olduğu assert ile doğrulanır**.
+- **CLIP ViT-L/14 seçim gerekçesi:** DINOv3 ViT-L ile aynı boyut sınıfında (1024 boyutlu gizli katman), ama farklı bir ön eğitim yöntemi (metin denetimli) kullanıyor.
+
+### 4.1 Öznitelik tanımı
+- **DINOv3 (SAT ve Web):** `last_hidden_state` (son katman normalizasyonundan sonraki çıktı) kullanılır. Token sırası `[CLS, R adet register, patch'ler]`'dır; R = `model.config.num_register_tokens` (beklenen 4, çalışma zamanında okunur).
+  - `cls = h[:, 0]`
+  - `patch_mean = h[:, 1 + R:].mean(dim=1)`
+  - **Öznitelik = concat(cls, patch_mean) → 2048 boyut.** Register token'ları kullanılmaz.
+  - Patch sayısı (R×R çözünürlükte (R/16)²: 16, 64, 196) assert ile doğrulanır.
+- **CLIP:** `CLIPVisionModel` çıktısındaki `pooler_output` (son katman normalizasyonundan sonraki CLS) → **1024 boyut**.
+- **ResNet-18:** Öznitelik çıkarılmaz; uçtan uca ince ayar yapılır.
+- Boyut farkı (2048 ve 1024) raporda belirtilir. Ana kıyas SAT ile Web arasındadır ve ikisi de aynı tanımı kullanır.
+
+### 4.2 Ön işleme
+1. 64×64 RGB görüntü, hedef çözünürlüğe R × R **PIL `Image.resize(..., Image.BICUBIC)`** ile büyütülür (uint8 üzerinde; sonuç otomatik olarak [0, 255] içinde kalır). R = 64 için yeniden boyutlandırma yapılmaz.
+2. Piksel değerleri 255'e bölünerek [0, 1] aralığına getirilir.
+3. Model'e özgü normalizasyon uygulanır:
+
+| Model | mean | std | Kaynak |
+|---|---|---|---|
+| DINOv3-SAT | (0.430, 0.411, 0.296) | (0.213, 0.156, 0.143) | Meta DINOv3 resmî deposu: SAT-493M modelleri için önerilen dönüşüm |
+| DINOv3-Web | (0.485, 0.456, 0.406) | (0.229, 0.224, 0.225) | ImageNet değerleri (Meta DINOv3, web modelleri) |
+| CLIP | (0.4815, 0.4578, 0.4082) | (0.2686, 0.2613, 0.2758) | OpenAI CLIP |
+| ResNet-18 | (0.485, 0.456, 0.406) | (0.229, 0.224, 0.225) | torchvision ImageNet |
+
+   - Her modelin `AutoImageProcessor`'ındaki değerler de yazdırılır. **Web ve CLIP için tablodaki değerlerle eşleşmeleri assert edilir.** SAT için processor farklı bir değer veriyorsa tablodaki Meta değeri kullanılır ve fark kayda geçer.
+4. Processor'ların yeniden boyutlandırma ve kırpma adımları **kullanılmaz**; ön işleme bu bölümdeki adımlarla elle yapılır.
+5. Dondurulmuş öznitelik çıkarımında veri artırma yoktur.
+
+### 4.3 Hassasiyet, determinizm ve sayısal kontrol
+- Bütün modeller **fp32** ile, `model.eval()` ve `torch.inference_mode()` altında çalıştırılır.
+- Öznitelik çıkarımında batch boyutu **64**, görüntü sırası kanonik indeks sırasıdır.
+- Her öznitelik matrisi kaydedilmeden önce `torch.isfinite(features).all()` kontrolünden geçer; başarısızsa çalışma durur.
+- Öznitelikler `features/{model}_{R}.npy` (float32, şekil 27000 × d) olarak kaydedilir.
+
+---
+
+## 5. Sınıflandırıcılar
+
+### 5.1 Linear probe (çok sınıflı lojistik regresyon)
+- **Standartlaştırma:** Her koşuda öznitelikler, **yalnızca o koşunun eğitim örneklerinden** hesaplanan ortalama ve standart sapmayla standartlaştırılır (std = 0 olan boyutlarda std = 1 alınır).
+- **Amaç fonksiyonu:**
+  L(W, b) = (1/n) Σᵢ CE(softmax(W·xᵢ + b), yᵢ) + (λ/2)·‖W‖²_F
+  (bias düzenlileştirilmez.)
+- **λ arama aralığı:** {10⁻⁶, 10⁻⁵, 10⁻⁴, 10⁻³, 10⁻², 10⁻¹, 1}.
+- **Optimizasyon:** PyTorch, GPU, tam-batch `torch.optim.LBFGS` (`line_search_fn="strong_wolfe"`, `max_iter=1000`, `tolerance_grad=1e-6`, `tolerance_change=1e-9`), W ve b sıfırdan başlatılır (deterministik).
+- **Seçim:** Doğrulama doğruluğu en yüksek λ. Eşitlikte **büyük λ** (daha güçlü düzenlileştirme) seçilir.
+- Seçilen λ ile model aynı eğitim setinde (zaten eğitilmiş olan) kullanılır ve test setinde **bir kez** ölçülür.
+- Yakınsama bilgisi (iterasyon sayısı, son kayıp) kaydedilir.
+- **Doğrulama testi:** Küçük bir alt kümede (ör. 2.000 örnek, λ = 10⁻³) PyTorch uygulamasının test doğruluğu, eşdeğer scikit-learn `LogisticRegression` (`C = 1/(λ·n)`, lbfgs) ile karşılaştırılır; fark ≤ 1 puan olmalıdır.
+
+### 5.2 kNN
+- **Benzerlik:** Kosinüs benzerliği. Öznitelikler L2-normalize edilir (standartlaştırma yapılmaz); benzerlik iç çarpımla hesaplanır (GPU).
+- **Oylama:** Çoğunluk oyu. Eşitlikte, eşit oy alan sınıflar arasından **en yakın komşusu daha benzer olan** sınıf seçilir.
+- **k arama aralığı:** {1, 3, 5, 10, 20, 50}, şu kısıtla: **few-shot'ta k ≤ K** (sınıf başına örnek sayısı); "tümü"nde bütün değerler. Böylece 1-shot'ta yalnızca k = 1, 5-shot'ta {1, 3, 5} denenir.
+- **Seçim:** Doğrulama doğruluğu en yüksek k. Eşitlikte **küçük k** seçilir.
+
+### 5.3 Az etikette doğrulama seti
+Bütün etiket düzeylerinde λ ve k, **tam doğrulama setinde** (4.050 görüntü) seçilir. Gerçek bir az etiketli senaryoda bu kadar etiketli doğrulama verisi bulunmaz. Bu durum **sınırlılık** olarak raporlanır: few-shot sonuçları, hiperparametrelerin iyi seçildiği bir üst sınırı temsil eder. Aynı kural bütün modellere uygulandığı için karşılaştırma adildir.
+
+---
+
+## 6. Baseline: ResNet-18
+
+| Ayar | Değer |
+|---|---|
+| Başlangıç | ImageNet-1K ağırlıkları; son katman `Linear(512, 10)` ile değiştirilir |
+| Giriş | 224 × 224 (4.2'deki bicubic büyütme), ImageNet normalizasyonu |
+| Optimizasyon | Adam, lr = 1e-4, weight decay = 1e-4, batch = 64 |
+| Kayıp | Cross-entropy |
+| Veri artırma (yalnızca eğitim) | Rastgele yatay çevirme (p = 0,5), rastgele dikey çevirme (p = 0,5), rastgele 0°/90°/180°/270° döndürme |
+| Tam veri | 15 epoch; her epoch sonunda doğrulama kaybı; **en düşük doğrulama kaybındaki ağırlıklar** seçilir |
+| Few-shot (K = 1, 5, 10, 100) | Sabit **500 optimizasyon adımı**; batch = min(64, eğitim örneği sayısı); her 50 adımda doğrulama kaybı ölçülür; en düşük doğrulama kaybındaki ağırlıklar seçilir |
+| Hassasiyet | fp32 (karma hassasiyet yok) |
+| Seed'ler | 0–4 |
+
+**Determinizm:** Her koşudan önce Python/NumPy/PyTorch/CUDA seed'leri sabitlenir; `torch.backends.cudnn.deterministic = True`, `torch.backends.cudnn.benchmark = False`, `torch.use_deterministic_algorithms(True, warn_only=True)`, ortam değişkeni `CUBLAS_WORKSPACE_CONFIG=:4096:8`; eğitim DataLoader'ı seed'li ayrı bir `torch.Generator` kullanır; `num_workers = 0`.
+
+**Kaydedilenler:** epoch/adım bazında eğitim ve doğrulama kaybı ile doğruluğu, seçilen epoch/adım, eğitim süresi, test tahminleri.
+
+---
+
+## 7. Deney matrisi
+
+| Deney | Modeller | Çözünürlük | Bölme | Etiket (K) | Sınıflandırıcı | Seed |
+|---|---|---|---|---|---|---|
+| **E1 — Ana deney (H₁)** | SAT, Web, CLIP; ResNet-18 | 224 | Rastgele | Tümü | LP, kNN; ResNet: ince ayar | 0–9; ResNet 0–4 |
+| **E2 — Few-shot (H₂)** | SAT, Web, CLIP; ResNet-18 | 224 | Rastgele | 1, 5, 10, 100, tümü | LP, kNN; ResNet: ince ayar | 0–9; ResNet 0–4 |
+| **E3 — Çözünürlük (keşifsel)** | SAT, Web | 64, 128, 224 | Rastgele | 10, tümü | LP, kNN | 0–9 |
+| **E4 — Bölme (H₃)** | SAT, Web, CLIP | 224 | Rastgele, coğrafi | 10, tümü | LP, kNN | 0–9 |
+
+- E1, E2'nin "tümü" düzeyidir; aynı koşular tekrar çalıştırılmaz, sonuçlar paylaşılır. E3 ve E4'ün 224 px / rastgele bölme hücreleri de E2'den alınır.
+- **Öznitelik çıkarımı:** SAT ve Web için 3 çözünürlük, CLIP için yalnızca 224 → **toplam 7 öznitelik matrisi** (her biri 27.000 görüntü). E4 yeni öznitelik gerektirmez.
+- **CLIP neden çözünürlük deneyinde yok:** Patch boyutu 14'tür ve konum gömmeleri 224 px için eğitilmiştir; 64 ve 128, 14'ün katı değildir. Çözünürlük sorusu SAT ile Web arasındaki ölçek farkıyla ilgilidir.
+
+---
+
+## 8. Metrikler ve istatistik
+
+### 8.1 Metrikler
+- **Birincil:** Test doğruluğu (Accuracy), 4.050 test görüntüsü üzerinde.
+- **İkincil:** Macro-F1 (`sklearn.metrics.f1_score(average="macro")`).
+- **Ek:** Sınıf bazında recall ve karışıklık matrisi.
+- Bütün metrikler seed'ler üzerinden **ortalama ± örneklem standart sapması (ddof = 1)** olarak raporlanır.
+
+### 8.2 İki düzeyli eşleştirilmiş bootstrap
+Belirsizliğin iki kaynağı vardır: seed (eğitim/doğrulama bölmesi ve few-shot örnek seçimi) ve sonlu test seti. İkisi birlikte şöyle hesaba katılır:
+
+```
+rng = np.random.default_rng(12345)
+B = 10000
+for b in range(B):
+    S* = rng.choice(seeds, size=len(seeds), replace=True)      # seed'leri yeniden örnekle
+    T* = rng.choice(test_idx, size=len(test_idx), replace=True) # test görüntülerini yeniden örnekle
+    istatistik_b = mean over s in S* of  [ metrik_A(s, T*) − metrik_B(s, T*) ]
+GA_%95 = percentile(istatistik, [2.5, 97.5])
+```
+- **Eşleştirme:** Aynı `S*` ve `T*`, karşılaştırılan iki koşul için birlikte kullanılır.
+- **Karar:** %95 güven aralığı sıfırı içermiyorsa fark anlamlı kabul edilir. Ayrıca farkın kaç seed'de pozitif olduğu raporlanır.
+
+### 8.3 Hipotez testleri
+- **H₁:** İstatistik = Acc(SAT) − Acc(Web); E1, LP. (kNN ve Macro-F1 için de raporlanır.)
+- **H₂:** İstatistik = [Acc(SAT) − Acc(Web)]_{K=1} − [Acc(SAT) − Acc(Web)]_{tümü}; E2, LP. Her bootstrap adımında aynı `S*` ve `T*` iki etiket düzeyinde de kullanılır. Ayrıca bütün K düzeylerinde Δ ve güven aralığı raporlanır.
+- **H₃:** Her model için Acc(rastgele) − Acc(coğrafi); E4, tam veri, LP. İki bölmenin test setleri farklı olduğu için `T*` her test seti için **bağımsız** örneklenir; `S*` ortaktır. Dağılım farkının etkisini görmek için Macro-F1 de raporlanır.
+
+---
+
+## 9. Görsel ve niteliksel analiz
+
+| Analiz | Tanım |
+|---|---|
+| Few-shot eğrisi | x: K (log eksen, "tümü" ayrı nokta), y: test doğruluğu; her model bir çizgi, ±1 std bandı; LP ve kNN ayrı paneller |
+| SAT − Web farkı | K'ya göre Δ ve %95 GA (hata çubukları) |
+| Çözünürlük grafiği | x: çözünürlük, y: doğruluk; SAT ve Web; K = 10 ve tümü ayrı paneller |
+| Bölme karşılaştırması | Model başına rastgele ve coğrafi doğruluk, ±1 std |
+| Karışıklık matrisleri | E1, LP, 10 seed ortalaması, satır bazında normalize; SAT, Web, CLIP, ResNet-18 |
+| Öznitelik uzayı | t-SNE (`perplexity=30`, `init="pca"`, `random_state=0`), L2-normalize öznitelikler, test setinden sınıf başına ilk 200 görüntü (kanonik sıraya göre); SAT ve Web yan yana |
+| Patch-PCA haritaları | 224 px, test setinde her sınıfın kanonik sıradaki ilk görüntüsü (10 görüntü); her görüntü için patch token'larında (CLS ve register hariç) PCA, ilk 3 bileşen her biri min–max ölçeklenerek RGB; SAT ve Web yan yana |
+| ResNet-18 öğrenme eğrileri | Epoch → eğitim ve doğrulama kaybı, 5 seed ortalaması ±1 std |
+| Başarısızlık analizi | E1, LP, **seed 0**, DINOv3-SAT: yanlış sınıflandırılan test görüntüleri içinde **tahmin olasılığı en yüksek 5 görüntü** (görüntü, gerçek sınıf, tahmin, olasılık); ayrıca SAT'ın yanılıp Web'in doğru bildiği ve tersi durumların sayısı ve 3'er örneği |
+
+---
+
+## 10. Karmaşıklık ölçümleri
+
+Her model ve çözünürlük için `results/complexity.csv`'ye:
+- Öğrenilebilir parametre sayısı
+- Görüntü başına FLOP (`torch.utils.flop_counter.FlopCounterMode`)
+- Çıkarım hızı (görüntü/s, batch = 64, T4, 10 batch ısıtmadan sonra 50 batch ortalaması)
+- Toplam öznitelik çıkarım süresi
+- LP ve kNN için eğitim ve çıkarım süresi (E1, seed 0)
+
+Teorik karmaşıklık (rapor için): ViT'te katman başına self-attention maliyeti O(N²·d), N = token sayısı (patch sayısı 64 px'te 16, 128 px'te 64, 224 px'te 196; artı CLS ve register'lar); kNN'de test görüntüsü başına O(n·d); LP'de L-BFGS iterasyonu başına O(n·d·C).
+
+---
+
+## 11. Testler
+
+Notebook'un "Birim testleri" bölümünde, hepsi `assert` ile:
+- [ ] Sınıf başına görüntü sayıları 3.1'deki tabloyla aynı
+- [ ] Rastgele bölmede eğitim, doğrulama ve test kümeleri kesişmiyor; birleşimleri 27.000
+- [ ] Test seti bütün seed'lerde aynı
+- [ ] Sınıf başına test/doğrulama sayıları 3.3'teki değerlerle birebir aynı
+- [ ] Coğrafi bölmede hiçbir blok iki kümede birden yok; her kümede her sınıftan ≥ 50 görüntü
+- [ ] Few-shot setlerinde her sınıftan tam K örnek; hepsi o seed'in eğitim setinden; 1 ⊂ 5 ⊂ 10 ⊂ 100
+- [ ] Öznitelik matrisleri 27.000 × 2048 (DINOv3) / 27.000 × 1024 (CLIP); NaN/Inf yok
+- [ ] Aynı görüntü iki kez verildiğinde aynı öznitelik (tolerans 1e-5)
+- [ ] İki DINOv3 modelinin parametre sayısı eşit
+- [ ] Web ve CLIP normalizasyon değerleri processor ile eşleşiyor
+- [ ] kNN (k = 1), bir eğitim noktası sorgulandığında kendi sınıfını veriyor
+- [ ] PyTorch LP ile scikit-learn LP arasındaki doğruluk farkı ≤ 1 puan
+- [ ] Bootstrap, iki özdeş tahmin dizisi için güven aralığını [0, 0] veriyor
+
+---
+
+## 12. Çıktı dosyaları
+
+```
+splits/
+  index.csv                         # genel indeks ↔ dosya adı ↔ etiket
+  random_test.json                  # sabit test indeksleri
+  random_seed{s}.json               # {"train": [...], "val": [...]}
+  geo_coords.csv                    # indeks → enlem, boylam, blok kimliği
+  geo_test.json, geo_seed{s}.json
+  fewshot_{random|geo}_seed{s}.json # {"1": [...], "5": [...], "10": [...], "100": [...]}
+features/                           # .gitignore'da; Kaggle Dataset olarak saklanır
+  {dinov3_sat|dinov3_web}_{64|128|224}.npy, clip_224.npy
+results/
+  runs.csv
+  summary.csv
+  bootstrap.csv
+  complexity.csv
+  resnet_history.csv
+  predictions/{run_id}.npy          # test olasılıkları (4050 × 10)
+figures/
+```
+
+**`runs.csv` sütunları:**
+`run_id, experiment, split, model, resolution, shots, classifier, seed, hparam_name, hparam_value, n_train, feature_dim, val_acc, test_acc, test_macro_f1, train_time_s, infer_time_s, converged`
+
+---
+
+## 13. Bilinen sınırlılıklar (rapora girecek)
+
+1. Few-shot deneylerinde hiperparametreler tam doğrulama setinde seçilir (bkz. 5.3).
+2. SAT-493M ile EuroSAT arasında ~17 katlık çözünürlük farkı vardır (0,6 m ve 10 m).
+3. EuroSAT yalnızca Avrupa'yı kapsar; sonuçlar başka coğrafyalara genellenemeyebilir.
+4. Rastgele ve coğrafi bölmenin test setleri farklıdır; coğrafi bölmede sınıf dağılımı tam dengelenemez.
+5. 0,5°'lik bloklar sınır komşuluğunu tamamen ortadan kaldırmaz (blok kenarındaki kareler komşu blokta olabilir).
+6. ResNet-18 ince ayarla, diğerleri dondurulmuş öznitelikle değerlendirilir; ResNet-18 bir referans noktasıdır, kontrollü kıyasın parçası değildir.
+7. Yalnızca RGB bantları kullanılır.
+8. Bootstrap güven aralıkları yalnızca seed ve test seti örneklemesinden kaynaklanan belirsizliği yansıtır.
+
+---
+
+## 14. Uygulamada doğrulanacaklar (kodun ilk çalıştırmasında)
+
+- [ ] Zenodo'daki dosyalar ve md5 değerleri (indirme sonrası yazdırılır)
+- [ ] Sınıf başına görüntü sayıları (3.1)
+- [ ] RGB ↔ MS dosya adı eşleşmesi ve koordinatların okunabilmesi
+- [ ] İki DINOv3 modelinin erişimi, parametre sayısı ve `num_register_tokens`
+- [ ] Processor normalizasyon değerleri (4.2)
+- [ ] Coğrafi bloğun sayısı ve dağılımı
+
+Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değişiklik Günlüğü'ne işlenmeden devam edilmez.
+
+---
+
+## Değişiklik Günlüğü
+
+| Tarih | Sürüm | Değişiklik | Gerekçe |
+|---|---|---|---|
+| 05.12.2026 | v1.0 | İlk taslak | — |
+| 05.12.2026 | v1.1 | Denetim sonrası düzeltmeler: SAT normalizasyonu Meta değerleriyle sabitlendi; kanonik indeks ve bölme fonksiyonları tanımlandı; dondurulmuş deneylerde 10 seed; iç içe few-shot seçimi; kNN'de k ≤ K; LP amaç fonksiyonu ve PyTorch uygulaması tanımlandı; iki düzeyli bootstrap; coğrafi bölmede eşleşme ve sınıf kapsama kuralları; determinizm ayarları; test listesi genişletildi | Kodun belirsizlik bırakmadan, tek bir doğru yorumla yazılabilmesi |
