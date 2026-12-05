@@ -1,0 +1,65 @@
+{
+  "protocol_version": "v1.3",
+  "zenodo_doi": "10.5281/zenodo.7711810",
+  "zenodo_license": "mit-license",
+  "zip_md5": {
+    "expected": {
+      "EuroSAT_RGB.zip": "f46e308c4d50d4bf32fedad2d3d62f3b",
+      "EuroSAT_MS.zip": "091174add3c8e680a49244acf185b9f0"
+    },
+    "verified_on_disk": {
+      "EuroSAT_RGB.zip": "f46e308c4d50d4bf32fedad2d3d62f3b",
+      "EuroSAT_MS.zip": "091174add3c8e680a49244acf185b9f0"
+    }
+  },
+  "total_images": 27000,
+  "class_counts": {
+    "AnnualCrop": 3000,
+    "Forest": 3000,
+    "HerbaceousVegetation": 3000,
+    "Highway": 2500,
+    "Industrial": 2500,
+    "Pasture": 2000,
+    "PermanentCrop": 2500,
+    "Residential": 3000,
+    "River": 2500,
+    "SeaLake": 3000
+  },
+  "geo_summary": {
+    "grid_deg": 0.5,
+    "e4_included_count": 27000,
+    "e4_excluded_count": 0,
+    "geo_test_count": 4061,
+    "geo_test_used_seed": 42,
+    "geo_val_used_seeds": {
+      "0": 0,
+      "1": 1,
+      "2": 2,
+      "3": 3,
+      "4": 4,
+      "5": 5,
+      "6": 6,
+      "7": 7,
+      "8": 8,
+      "9": 9
+    }
+  },
+  "generated_at_utc": "2026-12-05T13:15:37.729789+00:00",
+  "environment": {
+    "python": "3.13.18",
+    "platform": "Linux-6.18.55+-x86_64-with-glibc2.39",
+    "numpy": "2.1.3",
+    "pandas": "2.3.3",
+    "scikit_learn": "1.6.1",
+    "pillow": "13.0.0",
+    "matplotlib": "3.10.0",
+    "requests": "2.34.2",
+    "torch": "2.11.0+cpu",
+    "torchvision": "0.26.0+cpu",
+    "transformers": "5.20.2",
+    "rasterio": "1.5.2",
+    "pyproj": "3.8.0",
+    "cuda_available": false,
+    "gpu_name": null
+  }
+}
