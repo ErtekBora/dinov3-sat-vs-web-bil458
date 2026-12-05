@@ -3,7 +3,7 @@
 **Proje:** Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-**Sürüm:** v1.2 (5 Aralık 2026)
+**Sürüm:** v1.3 (5 Aralık 2026)
 
 > Bu belge, kod yazılmadan önce sabitlenen bütün deney kararlarını içerir ve kodun tek doğruluk kaynağıdır. Deneyler başladıktan sonra bir karar değişirse, değişiklik en alttaki **Değişiklik Günlüğü**ne tarihiyle ve gerekçesiyle yazılır. **Test sonuçlarına bakarak karar değiştirmek yasaktır.**
 
@@ -15,7 +15,7 @@
 2. Bir adım yapılamıyorsa (dosya yok, erişim yok, sayı tutmuyor) **sessizce geçici çözüm üretilmez**: çalışma durur, sorun raporlanır.
 3. Test seti yalnızca, hiperparametreler doğrulama setinde seçildikten sonra, **koşu başına tek bir kez** kullanılır.
 4. Token, şifre ya da kişisel yol koda yazılmaz. Hugging Face token'ı Kaggle'da `UserSecretsClient().get_secret("HF_TOKEN")`, diğer ortamlarda `HF_TOKEN` ortam değişkeninden okunur.
-5. Bütün yollar notebook'un başındaki tek bir yapılandırma hücresinde tanımlanır. Kaggle algılanırsa `/kaggle/working`, değilse notebook'un bulunduğu klasör kullanılır.
+5. Bütün yollar notebook'un başındaki tek bir yapılandırma hücresinde tanımlanır. Çalışma kökü: Kaggle algılanırsa `/kaggle/working`; değilse mevcut dizinden yukarı doğru `PROTOCOL.md` aranır, bulunursa onun klasörü (repo kökü), bulunamazsa mevcut çalışma dizini. Veri indirme `ALLOW_DOWNLOAD` bayrağıyla yönetilir: varsayılanı Kaggle'da `True`, diğer ortamlarda `False`; elle `True` yapılabilir. İndirme kapalıysa ve gerekli dosyalar yoksa, ilgili bölümler açık bir mesajla atlanır ve sentetik birim testleri yine çalışır.
 6. Hesaplanmış her ara ürün (bölmeler, öznitelikler, tahminler) diske kaydedilir. Notebook, kayıtlı dosya varsa onu yükler, yoksa hesaplar.
 7. Her sonuç satırı, onu üreten koşulu (model, çözünürlük, bölme, etiket düzeyi, sınıflandırıcı, seed, seçilen hiperparametre) eksiksiz taşır.
 
@@ -70,7 +70,9 @@ Hipotezlerin desteklenmemesi de geçerli bir sonuçtur ve raporda aynı ciddiyet
 Sayılar yüklemeden sonra doğrulanır; tutmazsa çalışma durur.
 
 ### 3.2 Kanonik sıra
-Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce etiket (0→9), sonra dosya adındaki sayı (ör. `AnnualCrop_1.jpg`, `AnnualCrop_2.jpg`, …) **sayısal olarak** artan. Bütün bölmeler, öznitelik matrisleri ve tahminler bu indeksle saklanır. Dosya adı ↔ indeks tablosu `splits/index.csv` olarak kaydedilir.
+Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce etiket (0→9), sonra dosya adındaki sayı (ör. `AnnualCrop_1.jpg`, `AnnualCrop_2.jpg`, …) **sayısal olarak** artan. Bütün bölmeler, öznitelik matrisleri ve tahminler bu indeksle saklanır. Dosya adı ↔ indeks tablosu `splits/index.csv` olarak kaydedilir. `train_test_split`'e indeksler bu kanonik sırada (0, 1, …, 26999) verilir. Bütün JSON dosyalarına yazılan indeks listeleri **artan sırada** (`np.sort`) saklanır.
+
+**Görüntü önbelleği (uygulama ayrıntısı):** RGB görüntüleri zip açılmadan okunur ve kanonik sırayla tek bir uint8 dizi olarak `cache/eurosat_rgb_uint8.npy` (27000 × 64 × 64 × 3) dosyasına kaydedilir. Sonraki fazlar görüntüleri buradan okur. `cache/` git dışıdır.
 
 ### 3.3 Rastgele bölme (ana bölme)
 1. **Test seti (sabit):**
@@ -80,15 +82,18 @@ Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce eti
 3. Beklenen sınıf başına sayılar: test ve doğrulamada 3000'lik sınıflar için 450, 2500'lük sınıflar için 375, 2000'lik sınıf için 300. Bu sayılar testle doğrulanır.
 
 ### 3.4 Coğrafi bölme (yalnızca E4)
-1. **Koordinatlar:** Her MS GeoTIFF'in merkez pikselinin koordinatı, dosyanın kendi koordinat sisteminden WGS84 enlem/boylama dönüştürülür (`rasterio` + `pyproj`).
+1. **Koordinatlar:** Her MS GeoTIFF'in **görüntü merkezi** `src.transform * (src.width / 2, src.height / 2)` ile (64×64 için piksel köşesi (32, 32), yani yamanın tam geometrik merkezi) dosyanın kendi koordinat sisteminde hesaplanır ve `pyproj.Transformer.from_crs(src.crs, "EPSG:4326", always_xy=True)` ile WGS84 boylam/enleme dönüştürülür. MS zip'i diske açılmaz; dosyalar `rasterio` `zip://` yoluyla, zip içi gerçek yollarla açılır.
 2. **Eşleştirme:** RGB ve MS dosyaları **dosya adının uzantısız kısmıyla** eşleştirilir (`AnnualCrop_1.jpg` ↔ `AnnualCrop_1.tif`).
    - Eşleşen sayı raporlanır.
    - **Eşleşmeyen ya da koordinatı okunamayan görüntüler E4'ten çıkarılır** (diğer deneyler etkilenmez); sayıları raporlanır.
    - Eşleşmeyen oranı %1'i aşarsa çalışma durur ve karar sorulur.
 3. **Bloklar:** Enlem ve boylam 0,5°'lik ızgaraya bölünür; blok kimliği `(floor(lat/0.5), floor(lon/0.5))`. Blok sayısı ve blok başına görüntü dağılımı raporlanır.
-4. **Test seti (sabit):** Blok kimlikleri sıralanır, `np.random.default_rng(42).permutation` ile karıştırılır. Bloklar bu sırayla test setine eklenir; toplam test görüntüsü **ilk kez E4 verisinin %15'ine ulaştığında veya geçtiğinde** durulur.
-5. **Eğitim/doğrulama (seed başına):** Kalan bloklar `np.random.default_rng(seed)` ile karıştırılır; aynı kuralla ~%15'lik (E4 verisine göre) doğrulama seti ayrılır, gerisi eğitimdir.
-6. **Sınıf kapsama kuralı:** Her kümede (eğitim, doğrulama, test) **her sınıftan en az 50 görüntü** bulunmalıdır. Sağlanmazsa test için `42, 43, 44, …`; doğrulama için `seed + 100, seed + 200, …` sırasıyla yeniden denenir. Kullanılan nihai seed kaydedilir.
+4. **Test seti (sabit):** Blok kimlikleri artan sırada (önce enlem, sonra boylam bloğu) sıralanır, `np.random.default_rng(42).permutation` ile karıştırılır. Bloklar bu sırayla test setine eklenir; toplam test görüntüsü **ilk kez E4 verisinin %15'ine ulaştığında veya geçtiğinde** durulur.
+5. **Eğitim/doğrulama (seed başına):** Kalan blok kimlikleri yine artan sırada sıralanıp `np.random.default_rng(seed)` ile karıştırılır; aynı kuralla ~%15'lik (E4 verisine göre) doğrulama seti ayrılır, gerisi eğitimdir.
+6. **Sınıf kapsama kuralı:**
+   - Test setinde her sınıftan **≥ 50** görüntü ve test dışında kalan kısımda her sınıftan **≥ 150** görüntü (ileride ≥ 50 doğrulama + ≥ 100 eğitim için) bulunmalıdır.
+   - Doğrulama setinde her sınıftan **≥ 50**, eğitim setinde her sınıftan **≥ 100** görüntü bulunmalıdır (K = 100 few-shot seçimi için).
+   - Sağlanmazsa test için seed sırasıyla `42, 43, 44, …`; doğrulama için `seed, seed + 100, seed + 200, …` denenir (en fazla 50 deneme; sonra çalışma durur). Kullanılan nihai seed JSON'a `used_seed` olarak yazılır.
 7. **Kural:** Bir blok yalnızca tek bir kümede bulunabilir (testle doğrulanır).
 8. Her kümenin sınıf dağılımı tabloyla raporlanır.
 
@@ -96,7 +101,7 @@ Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce eti
 
 ### 3.5 Few-shot örnek seçimi
 - **Etiket düzeyleri:** sınıf başına K ∈ {1, 5, 10, 100} ve "tümü" (bütün eğitim seti).
-- **İç içe seçim:** Her seed ve her sınıf için, o seed'in eğitim setindeki sınıf indeksleri `np.random.default_rng(seed)` ile **bir kez** karıştırılır (sınıflar 0→9 sırasıyla işlenir); K-shot seti her sınıfın **ilk K** elemanıdır. Böylece 1 ⊂ 5 ⊂ 10 ⊂ 100 olur ve düzeyler arası karşılaştırma örnek şansından daha az etkilenir.
+- **İç içe seçim:** Her seed ve her sınıf için, o seed'in eğitim setindeki sınıf indeksleri **artan sıraya dizildikten sonra** `np.random.default_rng(seed)` ile **bir kez** karıştırılır (sınıflar 0→9 sırasıyla işlenir); K-shot seti her sınıfın **ilk K** elemanıdır. Böylece 1 ⊂ 5 ⊂ 10 ⊂ 100 olur ve düzeyler arası karşılaştırma örnek şansından daha az etkilenir.
 - Doğrulama ve test setleri etiket düzeyinden bağımsızdır, değişmez.
 - Seçilen indeksler `splits/` altına kaydedilir; bütün modeller **aynı** örneklerle değerlendirilir.
 
@@ -303,12 +308,16 @@ Notebook'un "Birim testleri" bölümünde, hepsi `assert` ile:
 
 ```
 splits/
-  index.csv                         # genel indeks ↔ dosya adı ↔ etiket
-  random_test.json                  # sabit test indeksleri
+  manifest.json                     # protokol sürümü, zip md5'leri, sınıf sayıları, üretim tarihi, ortam
+  index.csv                         # index, rel_path, filename, class_name, label
+  random_test.json                  # {"test": [...]}
   random_seed{s}.json               # {"train": [...], "val": [...]}
-  geo_coords.csv                    # indeks → enlem, boylam, blok kimliği
-  geo_test.json, geo_seed{s}.json
-  fewshot_{random|geo}_seed{s}.json # {"1": [...], "5": [...], "10": [...], "100": [...]}
+  geo_coords.csv                    # index, filename, matched, lat, lon, block_lat, block_lon (27.000 satır; eşleşmeyende matched=False, koordinatlar NaN)
+  geo_test.json                     # {"test": [...], "used_seed": 42, "excluded": [...]}  (excluded: E4'ten çıkarılan indeksler)
+  geo_seed{s}.json                  # {"train": [...], "val": [...], "used_seed": s}
+  fewshot_{random|geo}_seed{s}.json # {"1": [...], "5": [...], "10": [...], "100": [...]}  (anahtarlar metin)
+cache/                              # .gitignore'da
+  eurosat_rgb_uint8.npy
 features/                           # .gitignore'da; Kaggle Dataset olarak saklanır
   {dinov3_sat|dinov3_web}_{64|128|224}.npy, clip_224.npy
 results/
@@ -361,3 +370,4 @@ Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değ
 | 05.12.2026 | v1.0 | İlk taslak | — |
 | 05.12.2026 | v1.1 | Denetim sonrası düzeltmeler: SAT normalizasyonu Meta değerleriyle sabitlendi; kanonik indeks ve bölme fonksiyonları tanımlandı; dondurulmuş deneylerde 10 seed; iç içe few-shot seçimi; kNN'de k ≤ K; LP amaç fonksiyonu ve PyTorch uygulaması tanımlandı; iki düzeyli bootstrap; coğrafi bölmede eşleşme ve sınıf kapsama kuralları; determinizm ayarları; test listesi genişletildi | Kodun belirsizlik bırakmadan, tek bir doğru yorumla yazılabilmesi |
 | 05.12.2026 | v1.2 | Kaggle erişim testi sonuçları işlendi (14. bölüm); CLIP normalizasyonu tam hassasiyetle yazıldı; `dtype` parametresi ve `np.array` kopyası notu eklendi | 05.12.2026 Kaggle T4 testi (transformers 5.26.0, torch 2.11.0+cu130) |
+| 05.12.2026 | v1.3 | Uygulama planı soruları üzerine netleştirmeler (deney kararı değişmedi): çalışma kökü ve `ALLOW_DOWNLOAD` kuralı; GeoTIFF merkez tanımı; blok sıralaması; coğrafi bölmede ≥150 (test dışı) ve eğitimde ≥100 kuralı, en fazla 50 deneme; indekslerin artan sırada saklanması; JSON/CSV şemaları; görüntü önbelleği ve manifest dosyası | Kodlama ajanının Faz 1 planında sorduğu belirsizlikler |
