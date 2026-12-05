@@ -3,7 +3,7 @@
 **Proje:** Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-**Sürüm:** v1.3 (5 Aralık 2026)
+**Sürüm:** v1.4 (5 Aralık 2026)
 
 > Bu belge, kod yazılmadan önce sabitlenen bütün deney kararlarını içerir ve kodun tek doğruluk kaynağıdır. Deneyler başladıktan sonra bir karar değişirse, değişiklik en alttaki **Değişiklik Günlüğü**ne tarihiyle ve gerekçesiyle yazılır. **Test sonuçlarına bakarak karar değiştirmek yasaktır.**
 
@@ -274,12 +274,16 @@ GA_%95 = percentile(istatistik, [2.5, 97.5])
 
 ## 10. Karmaşıklık ölçümleri
 
-Her model ve çözünürlük için `results/complexity.csv`'ye:
-- Öğrenilebilir parametre sayısı
-- Görüntü başına FLOP (`torch.utils.flop_counter.FlopCounterMode`)
-- Çıkarım hızı (görüntü/s, batch = 64, T4, 10 batch ısıtmadan sonra 50 batch ortalaması)
-- Toplam öznitelik çıkarım süresi
-- LP ve kNN için eğitim ve çıkarım süresi (E1, seed 0)
+Her model ve çözünürlük için `results/complexity.csv`'ye, şu sütunlarla:
+`model, resolution, total_params, trainable_params, flops_per_image, throughput_img_per_s, feature_extract_time_s, lp_train_time_s, lp_infer_time_s, knn_train_time_s, knn_infer_time_s`
+
+- **`total_params`:** Omurganın toplam parametre sayısı (model boyutu). **`trainable_params`:** Deneyde güncellenen parametre sayısı (dondurulmuş modellerde 0; ResNet-18'de toplamla aynı).
+- **`flops_per_image`:** `torch.utils.flop_counter.FlopCounterMode` ile, tek görüntülük ileri geçiş (öznitelik havuzlama dahil).
+- **`throughput_img_per_s`:** **Yalnızca GPU ileri geçişi + havuzlama** (ön işlenmiş tensör üzerinde; CPU'daki yeniden boyutlandırma hariç). Kanonik sıradaki ilk 64 × 60 görüntü önceden ön işlenir; 10 batch ısıtma, ardından 50 batch, her ölçüm `torch.cuda.synchronize()` ile; asıl çıkarımdan **önce**, ayrı bir döngüde.
+- **`feature_extract_time_s`:** 27.000 görüntünün **uçtan uca** çıkarım süresi (ön işleme dahil).
+- LP ve kNN süreleri (E1, seed 0) Faz 4'te doldurulur; o zamana kadar boş (NaN) kalır.
+
+**Model kontrol kaydı:** Modeller ilk yüklendiğinde yapılan canlı kontrollerin sonuçları (iki DINOv3 modelinin parametre sayıları ve eşitliği, `num_register_tokens`, processor normalizasyon değerleri ve eşleşme sonucu, tek görüntü determinizm farkı) `results/model_checks.json` dosyasına yazılır. Sonraki çalıştırmalarda öznitelik matrisleri diskte olduğu için modeller yüklenmezse, birim testleri bu dosya üzerinden yapılır.
 
 Teorik karmaşıklık (rapor için): ViT'te katman başına self-attention maliyeti O(N²·d), N = token sayısı (patch sayısı 64 px'te 16, 128 px'te 64, 224 px'te 196; artı CLS ve register'lar); kNN'de test görüntüsü başına O(n·d); LP'de L-BFGS iterasyonu başına O(n·d·C).
 
@@ -318,10 +322,12 @@ splits/
   fewshot_{random|geo}_seed{s}.json # {"1": [...], "5": [...], "10": [...], "100": [...]}  (anahtarlar metin)
 cache/                              # .gitignore'da
   eurosat_rgb_uint8.npy
+ciktilar.zip                        # yalnızca Kaggle'da üretilir: splits/, figures/, results/ (features/, cache/, data/ hariç); .gitignore'da
 features/                           # .gitignore'da; Kaggle Dataset olarak saklanır
   {dinov3_sat|dinov3_web}_{64|128|224}.npy, clip_224.npy
 results/
   runs.csv
+  model_checks.json
   summary.csv
   bootstrap.csv
   complexity.csv
@@ -371,3 +377,4 @@ Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değ
 | 05.12.2026 | v1.1 | Denetim sonrası düzeltmeler: SAT normalizasyonu Meta değerleriyle sabitlendi; kanonik indeks ve bölme fonksiyonları tanımlandı; dondurulmuş deneylerde 10 seed; iç içe few-shot seçimi; kNN'de k ≤ K; LP amaç fonksiyonu ve PyTorch uygulaması tanımlandı; iki düzeyli bootstrap; coğrafi bölmede eşleşme ve sınıf kapsama kuralları; determinizm ayarları; test listesi genişletildi | Kodun belirsizlik bırakmadan, tek bir doğru yorumla yazılabilmesi |
 | 05.12.2026 | v1.2 | Kaggle erişim testi sonuçları işlendi (14. bölüm); CLIP normalizasyonu tam hassasiyetle yazıldı; `dtype` parametresi ve `np.array` kopyası notu eklendi | 05.12.2026 Kaggle T4 testi (transformers 5.26.0, torch 2.11.0+cu130) |
 | 05.12.2026 | v1.3 | Uygulama planı soruları üzerine netleştirmeler (deney kararı değişmedi): çalışma kökü ve `ALLOW_DOWNLOAD` kuralı; GeoTIFF merkez tanımı; blok sıralaması; coğrafi bölmede ≥150 (test dışı) ve eğitimde ≥100 kuralı, en fazla 50 deneme; indekslerin artan sırada saklanması; JSON/CSV şemaları; görüntü önbelleği ve manifest dosyası | Kodlama ajanının Faz 1 planında sorduğu belirsizlikler |
+| 05.12.2026 | v1.4 | Faz 2 plan soruları üzerine netleştirmeler (deney kararı değişmedi): `complexity.csv` sütun şeması (`total_params` / `trainable_params` ayrımı); çıkarım hızının yalnızca GPU ileri geçişi olarak, asıl çıkarımdan önce ayrı döngüde ölçülmesi; uçtan uca çıkarım süresinin ayrı sütun olması; `results/model_checks.json`; `ciktilar.zip` | Kodlama ajanının Faz 2 planında sorduğu belirsizlikler |
