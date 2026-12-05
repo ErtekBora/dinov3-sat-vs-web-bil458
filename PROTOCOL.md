@@ -3,7 +3,7 @@
 **Proje:** Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-**Sürüm:** v1.1 (5 Aralık 2026)
+**Sürüm:** v1.2 (5 Aralık 2026)
 
 > Bu belge, kod yazılmadan önce sabitlenen bütün deney kararlarını içerir ve kodun tek doğruluk kaynağıdır. Deneyler başladıktan sonra bir karar değişirse, değişiklik en alttaki **Değişiklik Günlüğü**ne tarihiyle ve gerekçesiyle yazılır. **Test sonuçlarına bakarak karar değiştirmek yasaktır.**
 
@@ -122,7 +122,8 @@ Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce eti
 | **CLIP ViT-L/14** | `openai/clip-vit-large-patch14` | İnternet görüntü–metin çiftleri | Dondurulmuş öznitelik (referans) |
 | **ResNet-18** | `torchvision.models.resnet18(weights="IMAGENET1K_V1")` | ImageNet-1K | Tam ince ayar (baseline) |
 
-- DINOv3 modelleri `transformers` (≥ 4.56) ile `AutoModel.from_pretrained` kullanılarak yüklenir.
+- DINOv3 modelleri `transformers` (≥ 4.56; test edilen sürüm 5.26.0) ile `AutoModel.from_pretrained(..., dtype=torch.float32)` kullanılarak yüklenir (`torch_dtype` parametresi kullanımdan kalkmıştır).
+- CLIP, `CLIPVisionModel.from_pretrained` ile yüklenir. Yükleme sırasında metin kodlayıcısına ait ağırlıkların "UNEXPECTED" olarak listelenmesi beklenen bir durumdur (yalnızca görüntü kodlayıcısı kullanılır).
 - İki DINOv3 modelinin parametre sayısı çalışma zamanında yazdırılır ve **eşit olduğu assert ile doğrulanır**.
 - **CLIP ViT-L/14 seçim gerekçesi:** DINOv3 ViT-L ile aynı boyut sınıfında (1024 boyutlu gizli katman), ama farklı bir ön eğitim yöntemi (metin denetimli) kullanıyor.
 
@@ -137,7 +138,7 @@ Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce eti
 - Boyut farkı (2048 ve 1024) raporda belirtilir. Ana kıyas SAT ile Web arasındadır ve ikisi de aynı tanımı kullanır.
 
 ### 4.2 Ön işleme
-1. 64×64 RGB görüntü, hedef çözünürlüğe R × R **PIL `Image.resize(..., Image.BICUBIC)`** ile büyütülür (uint8 üzerinde; sonuç otomatik olarak [0, 255] içinde kalır). R = 64 için yeniden boyutlandırma yapılmaz.
+1. 64×64 RGB görüntü, hedef çözünürlüğe R × R **PIL `Image.resize(..., Image.BICUBIC)`** ile büyütülür (uint8 üzerinde; sonuç otomatik olarak [0, 255] içinde kalır). R = 64 için yeniden boyutlandırma yapılmaz. PIL görüntüsü tensöre `np.array(img)` (kopya) ile çevrilir; `np.asarray` salt okunur dizi uyarısı verir.
 2. Piksel değerleri 255'e bölünerek [0, 1] aralığına getirilir.
 3. Model'e özgü normalizasyon uygulanır:
 
@@ -145,7 +146,7 @@ Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce eti
 |---|---|---|---|
 | DINOv3-SAT | (0.430, 0.411, 0.296) | (0.213, 0.156, 0.143) | Meta DINOv3 resmî deposu: SAT-493M modelleri için önerilen dönüşüm |
 | DINOv3-Web | (0.485, 0.456, 0.406) | (0.229, 0.224, 0.225) | ImageNet değerleri (Meta DINOv3, web modelleri) |
-| CLIP | (0.4815, 0.4578, 0.4082) | (0.2686, 0.2613, 0.2758) | OpenAI CLIP |
+| CLIP | (0.48145466, 0.4578275, 0.40821073) | (0.26862954, 0.26130258, 0.27577711) | OpenAI CLIP (processor değerleri, tam hassasiyet) |
 | ResNet-18 | (0.485, 0.456, 0.406) | (0.229, 0.224, 0.225) | torchvision ImageNet |
 
    - Her modelin `AutoImageProcessor`'ındaki değerler de yazdırılır. **Web ve CLIP için tablodaki değerlerle eşleşmeleri assert edilir.** SAT için processor farklı bir değer veriyorsa tablodaki Meta değeri kullanılır ve fark kayda geçer.
@@ -343,8 +344,10 @@ figures/
 - [ ] Zenodo'daki dosyalar ve md5 değerleri (indirme sonrası yazdırılır)
 - [ ] Sınıf başına görüntü sayıları (3.1)
 - [ ] RGB ↔ MS dosya adı eşleşmesi ve koordinatların okunabilmesi
-- [ ] İki DINOv3 modelinin erişimi, parametre sayısı ve `num_register_tokens`
-- [ ] Processor normalizasyon değerleri (4.2)
+- [x] İki DINOv3 modelinin erişimi, parametre sayısı ve `num_register_tokens` — 05.12.2026 Kaggle testi: ikisi de **303.129.600** parametre, `num_register_tokens = 4`, `hidden_size = 1024`, `patch_size = 16`
+- [x] Processor normalizasyon değerleri (4.2) — SAT processor'ı Meta'nın SAT değerlerini, Web processor'ı ImageNet değerlerini veriyor; ikisi de protokolle aynı
+- [x] Token şekilleri — 64 / 128 / 224 px'te sırasıyla 21 / 69 / 201 token (1 CLS + 4 register + 16 / 64 / 196 patch); fp32'de NaN yok, aynı girdi aynı çıktıyı veriyor
+- [x] CLIP ViT-L/14 görüntü kodlayıcısı: 303.179.776 parametre, `pooler_output` 1024 boyut
 - [ ] Coğrafi bloğun sayısı ve dağılımı
 
 Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değişiklik Günlüğü'ne işlenmeden devam edilmez.
@@ -357,3 +360,4 @@ Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değ
 |---|---|---|---|
 | 05.12.2026 | v1.0 | İlk taslak | — |
 | 05.12.2026 | v1.1 | Denetim sonrası düzeltmeler: SAT normalizasyonu Meta değerleriyle sabitlendi; kanonik indeks ve bölme fonksiyonları tanımlandı; dondurulmuş deneylerde 10 seed; iç içe few-shot seçimi; kNN'de k ≤ K; LP amaç fonksiyonu ve PyTorch uygulaması tanımlandı; iki düzeyli bootstrap; coğrafi bölmede eşleşme ve sınıf kapsama kuralları; determinizm ayarları; test listesi genişletildi | Kodun belirsizlik bırakmadan, tek bir doğru yorumla yazılabilmesi |
+| 05.12.2026 | v1.2 | Kaggle erişim testi sonuçları işlendi (14. bölüm); CLIP normalizasyonu tam hassasiyetle yazıldı; `dtype` parametresi ve `np.array` kopyası notu eklendi | 05.12.2026 Kaggle T4 testi (transformers 5.26.0, torch 2.11.0+cu130) |
