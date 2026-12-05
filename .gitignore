@@ -225,6 +225,7 @@ __marimo__/
 data/
 cache/
 features/
+ciktilar.zip
 *.npz
 *.pt
 *.pth
