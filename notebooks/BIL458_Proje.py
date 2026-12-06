@@ -16,7 +16,7 @@
 #
 # - **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 # - **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-# - **Protokol Sürümü:** `PROTOCOL.md` v1.5
+# - **Protokol Sürümü:** `PROTOCOL.md` v1.6
 #
 # Bu çalışma defteri, deney protokolündeki kararları birebir uygulayacak biçimde tekil ve kendi kendine yeten bir yapıda hazırlanmıştır. Hesaplanan tüm ara ürünler (`splits/`, `cache/`, `features/`, `results/`, `figures/`) diske kaydedilir; kayıtlı dosya mevcutsa yeniden hesaplanmadan doğrudan yüklenir.
 
@@ -102,6 +102,7 @@ import requests
 import sklearn
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from PIL import Image
 from sklearn.metrics import f1_score
 from sklearn.model_selection import train_test_split
@@ -274,13 +275,14 @@ SAMPLE_FIG_PATH: Path = FIGURES_DIR / "ornek_goruntuler.png"
 COMPLEXITY_CSV_PATH: Path = RESULTS_DIR / "complexity.csv"
 MODEL_CHECKS_JSON_PATH: Path = RESULTS_DIR / "model_checks.json"
 RUNS_CSV_PATH: Path = RESULTS_DIR / "runs.csv"
+LP_CONVERGENCE_CSV_PATH: Path = RESULTS_DIR / "lp_convergence.csv"
 RESNET_HISTORY_CSV_PATH: Path = RESULTS_DIR / "resnet_history.csv"
 PREDICTIONS_DIR: Path = RESULTS_DIR / "predictions"
 RESNET_CURVE_FIG_PATH: Path = FIGURES_DIR / "resnet_ogrenme_egrileri.png"
 OUTPUT_ZIP_PATH: Path = ROOT_DIR / "ciktilar.zip"
 
 # Protokol ve Zenodo kaynak sabitleri
-PROTOCOL_VERSION: str = "v1.5"
+PROTOCOL_VERSION: str = "v1.6"
 ZENODO_RECORD_ID: str = "7711810"
 ZENODO_DOI: str = "10.5281/zenodo.7711810"
 ZENODO_API_URL: str = f"https://zenodo.org/api/records/{ZENODO_RECORD_ID}"
@@ -472,6 +474,25 @@ RESNET_HISTORY_COLUMNS: list[str] = [
     "val_loss",
     "val_acc",
     "is_best",
+]
+
+# Faz 4 (Linear Probe ve kNN) sabitleri (PROTOCOL.md 5, 7, 10, 12 v1.6)
+LP_LAMBDA_GRID: list[float] = [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
+LP_MAX_ITER: int = 1000
+LP_TOLERANCE_GRAD: float = 1e-6
+LP_TOLERANCE_CHANGE: float = 1e-9
+KNN_K_GRID: list[int] = [1, 3, 5, 10, 20, 50]
+EXPECTED_FROZEN_RUN_COUNT: int = 580
+
+LP_CONVERGENCE_COLUMNS: list[str] = [
+    "run_id",
+    "lambda",
+    "val_acc",
+    "n_iter",
+    "func_evals",
+    "final_loss",
+    "converged",
+    "selected",
 ]
 
 print(f"IS_KAGGLE      : {IS_KAGGLE}")
@@ -3375,6 +3396,1036 @@ if COMPLEXITY_DF is not None:
     print("\n=== Karmaşıklık Ölçümleri Özeti (results/complexity.csv) ===")
     print(COMPLEXITY_DF.to_string(index=False))
 
+# %%
+# 4.3 Dondurulmuş öznitelikler üzerinde Linear Probe (L-BFGS) ve kNN sınıflandırıcı tanımları (PROTOCOL.md 5.1-5.3)
+
+
+def standardize_from_train(
+    x_train: torch.Tensor,
+    x_val: torch.Tensor,
+    x_test: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """
+    Öznitelikleri YALNIZCA eğitim örneklerinden hesaplanan ortalama ve standart sapmayla
+    (ddof=0, StandardScaler uyumlu; std=0 olan boyutlarda std=1) standartlaştırır (PROTOCOL.md 5.1).
+    """
+    assert x_train.ndim == 2 and x_val.ndim == 2 and x_train.shape[1] == x_val.shape[1]
+    assert x_train.dtype == torch.float32 and x_val.dtype == torch.float32
+
+    mean = x_train.mean(dim=0, keepdim=True)
+    std = x_train.std(dim=0, correction=0, keepdim=True)
+    std_safe = torch.where(std == 0.0, torch.ones_like(std), std)
+
+    x_train_std = (x_train - mean) / std_safe
+    x_val_std = (x_val - mean) / std_safe
+    x_test_std = ((x_test - mean) / std_safe) if x_test is not None else None
+
+    if not bool(torch.isfinite(x_train_std).all() and torch.isfinite(x_val_std).all()):
+        raise RuntimeError("Standartlaştırma sonrasında eğitim/doğrulama özniteliklerinde NaN/Inf oluştu!")
+    if x_test_std is not None and not bool(torch.isfinite(x_test_std).all()):
+        raise RuntimeError("Standartlaştırma sonrasında test özniteliklerinde NaN/Inf oluştu!")
+
+    return x_train_std, x_val_std, x_test_std, mean, std_safe
+
+
+def fit_linear_probe_lbfgs(
+    x_train_std: torch.Tensor,
+    y_train: torch.Tensor,
+    reg_lambda: float,
+    num_classes: int = 10,
+    max_iter: int = LP_MAX_ITER,
+    tolerance_grad: float = LP_TOLERANCE_GRAD,
+    tolerance_change: float = LP_TOLERANCE_CHANGE,
+) -> dict[str, Any]:
+    """
+    Tek bir lambda adayı için W ve b'yi SIFIRDAN başlatarak (warm-start yok) tam-batch PyTorch
+    L-BFGS (strong_wolfe, max_iter=1000, varsayılan max_eval=1250) ile çok sınıflı lojistik
+    regresyon eğitir: L(W, b) = CE_mean(X W^T + b, y) + (lambda / 2) * ||W||_F^2 (bias düzenlileştirilmez).
+    """
+    n_ornek, d_boyut = int(x_train_std.shape[0]), int(x_train_std.shape[1])
+    assert n_ornek > 0 and d_boyut > 0
+    lam_f = float(reg_lambda)
+    assert lam_f > 0.0, f"Düzenlileştirme katsayısı pozitif olmalıdır: {lam_f}"
+
+    # Her lambda adayı bağımsız olarak sıfırdan başlatılır (deterministik, warm-start yok)
+    W = torch.zeros((num_classes, d_boyut), dtype=torch.float32, device=x_train_std.device, requires_grad=True)
+    b = torch.zeros((num_classes,), dtype=torch.float32, device=x_train_std.device, requires_grad=True)
+
+    # max_eval belirtilmez -> PyTorch varsayılanı (int(max_iter * 1.25) = 1250) kullanılır
+    optimizer = torch.optim.LBFGS(
+        [W, b],
+        lr=1.0,
+        max_iter=int(max_iter),
+        tolerance_grad=float(tolerance_grad),
+        tolerance_change=float(tolerance_change),
+        line_search_fn="strong_wolfe",
+    )
+
+    def _closure() -> torch.Tensor:
+        optimizer.zero_grad(set_to_none=True)
+        logits = x_train_std @ W.t() + b
+        ce_loss = F.cross_entropy(logits, y_train, reduction="mean")
+        reg_term = 0.5 * lam_f * torch.sum(W * W)
+        toplam_kayip = ce_loss + reg_term
+        if bool(torch.isfinite(toplam_kayip)):
+            toplam_kayip.backward()
+        return toplam_kayip
+
+    with torch.enable_grad():
+        optimizer.step(_closure)
+
+    with torch.no_grad():
+        if not bool(torch.isfinite(W).all() and torch.isfinite(b).all()):
+            raise RuntimeError(f"LP L-BFGS (lambda={lam_f:g}) NaN veya Inf ağırlık üretti!")
+        son_logits = x_train_std @ W.t() + b
+        son_kayip_t = F.cross_entropy(son_logits, y_train, reduction="mean") + 0.5 * lam_f * torch.sum(W * W)
+        if not bool(torch.isfinite(son_kayip_t)):
+            raise RuntimeError(f"LP L-BFGS (lambda={lam_f:g}) NaN veya Inf son kayıp üretti!")
+        final_loss = float(son_kayip_t.item())
+
+    opt_durum = optimizer.state[W]
+    n_iter = int(opt_durum.get("n_iter", 0))
+    func_evals = int(opt_durum.get("func_evals", 0))
+    max_eval_siniri = int(optimizer.param_groups[0]["max_eval"])
+    converged = bool(n_iter < int(max_iter) and func_evals < max_eval_siniri)
+
+    return {
+        "W": W.detach().clone(),
+        "b": b.detach().clone(),
+        "n_iter": n_iter,
+        "func_evals": func_evals,
+        "final_loss": final_loss,
+        "converged": converged,
+    }
+
+
+def select_best_lambda_candidate(
+    candidate_records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """
+    Aday lambda sonuçları arasından doğrulama doğruluğu (val_correct / val_acc) en yüksek olanı seçer;
+    eşitlikte DAHA BÜYÜK lambda seçilir (PROTOCOL.md 5.1).
+    """
+    assert len(candidate_records) > 0, "Lambda aday listesi boş olamaz."
+    # Önce val_acc (veya val_correct), eşitlikte lambda büyük olan maksimumdur
+    return dict(
+        max(
+            candidate_records,
+            key=lambda kayit: (
+                int(kayit["val_correct"]) if "val_correct" in kayit else float(kayit["val_acc"]),
+                float(kayit["lambda"]),
+            ),
+        )
+    )
+
+
+def run_linear_probe_search(
+    run_id: str,
+    x_train: torch.Tensor,
+    y_train: torch.Tensor,
+    x_val: torch.Tensor,
+    y_val: torch.Tensor,
+    x_test: torch.Tensor,
+    y_test: torch.Tensor,
+    lambdas: Sequence[float] = LP_LAMBDA_GRID,
+    num_classes: int = 10,
+    max_iter: int = LP_MAX_ITER,
+) -> dict[str, Any]:
+    """
+    Yalnızca eğitim verisiyle standartlaştırma yapar, 7 lambda adayını sıfırdan eğitip tam doğrulama
+    kümesinde değerlendirir, eşitlikte büyük lambda kuralıyla en iyisini seçer ve test kümesinde
+    YALNIZCA BİR KEZ değerlendirir (PROTOCOL.md 0.3, 5.1, 5.3, 10 v1.6).
+    """
+    device = x_train.device
+    sirali_lambdalar = sorted(float(lam) for lam in lambdas)
+    n_val = int(len(y_val))
+    n_test = int(len(y_test))
+    assert n_val > 0 and n_test > 0
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t_egitim_bas = time.perf_counter()
+
+    x_train_std, x_val_std, _, mean, std_safe = standardize_from_train(x_train, x_val, None)
+
+    adaylar: list[dict[str, Any]] = []
+    for lam in sirali_lambdalar:
+        fit_sonuc = fit_linear_probe_lbfgs(
+            x_train_std=x_train_std,
+            y_train=y_train,
+            reg_lambda=lam,
+            num_classes=num_classes,
+            max_iter=max_iter,
+        )
+        with torch.no_grad():
+            val_logits = x_val_std @ fit_sonuc["W"].t() + fit_sonuc["b"]
+            if not bool(torch.isfinite(val_logits).all()):
+                raise RuntimeError(f"{run_id} (lambda={lam:g}) doğrulama logitlerinde NaN/Inf!")
+            val_dogru = int((val_logits.argmax(dim=1) == y_val).sum().item())
+            val_acc = float(val_dogru / n_val)
+
+        if not fit_sonuc["converged"]:
+            print(
+                f"  UYARI: LP L-BFGS yakınsama sınırına ulaştı -> {run_id} | "
+                f"lambda={lam:g} | n_iter={fit_sonuc['n_iter']} | func_evals={fit_sonuc['func_evals']}"
+            )
+
+        adaylar.append(
+            {
+                "lambda": lam,
+                "val_correct": val_dogru,
+                "val_acc": val_acc,
+                "W": fit_sonuc["W"],
+                "b": fit_sonuc["b"],
+                "n_iter": int(fit_sonuc["n_iter"]),
+                "func_evals": int(fit_sonuc["func_evals"]),
+                "final_loss": float(fit_sonuc["final_loss"]),
+                "converged": bool(fit_sonuc["converged"]),
+            }
+        )
+
+    en_iyi = select_best_lambda_candidate(adaylar)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    train_time_s = float(time.perf_counter() - t_egitim_bas)
+
+    # Test kümesi YALNIZCA BİR KEZ, seçilen en iyi lambda ağırlıklarıyla değerlendirilir
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t_test_bas = time.perf_counter()
+
+    with torch.no_grad():
+        x_test_std = (x_test - mean) / std_safe
+        if not bool(torch.isfinite(x_test_std).all()):
+            raise RuntimeError(f"{run_id} standartlaştırılmış test özniteliklerinde NaN/Inf!")
+        test_logits = x_test_std @ en_iyi["W"].t() + en_iyi["b"]
+        test_probs_t = torch.softmax(test_logits, dim=-1)
+        if not bool(torch.isfinite(test_probs_t).all()):
+            raise RuntimeError(f"{run_id} test olasılıklarında NaN/Inf!")
+        test_preds_t = test_probs_t.argmax(dim=1)
+        test_dogru = int((test_preds_t == y_test).sum().item())
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    infer_time_s = float(time.perf_counter() - t_test_bas)
+
+    test_probs_np = test_probs_t.cpu().numpy().astype(np.float32, copy=False)
+    test_preds_np = test_preds_t.cpu().numpy()
+    y_test_np = y_test.cpu().numpy()
+    test_acc = float(test_dogru / n_test)
+    test_macro_f1 = float(f1_score(y_test_np, test_preds_np, average="macro"))
+
+    secilen_lam = float(en_iyi["lambda"])
+    yakinsama_satirlari = [
+        {
+            "run_id": run_id,
+            "lambda": float(a["lambda"]),
+            "val_acc": float(a["val_acc"]),
+            "n_iter": int(a["n_iter"]),
+            "func_evals": int(a["func_evals"]),
+            "final_loss": float(a["final_loss"]),
+            "converged": bool(a["converged"]),
+            "selected": bool(float(a["lambda"]) == secilen_lam),
+        }
+        for a in adaylar
+    ]
+
+    return {
+        "best_lambda": secilen_lam,
+        "val_acc": float(en_iyi["val_acc"]),
+        "test_acc": test_acc,
+        "test_macro_f1": test_macro_f1,
+        "test_probs": test_probs_np,
+        "train_time_s": train_time_s,
+        "infer_time_s": infer_time_s,
+        "converged": bool(en_iyi["converged"]),
+        "convergence_rows": yakinsama_satirlari,
+    }
+
+
+def get_allowed_knn_ks(
+    shots: str,
+    k_grid: Sequence[int] = KNN_K_GRID,
+) -> list[int]:
+    """Few-shot düzeylerinde k <= K kısıtını, 'all' düzeyinde tüm k değerlerini döndürür (PROTOCOL.md 5.2)."""
+    sirali_k = sorted(int(k) for k in k_grid)
+    shots_str = str(shots)
+    if shots_str == "all":
+        return sirali_k
+    ust_sinir = int(shots_str)
+    izinli = [k for k in sirali_k if k <= ust_sinir]
+    assert len(izinli) > 0, f"shots={shots_str} için geçerli k adayı kalmadı!"
+    return izinli
+
+
+def knn_cosine_vote_predict(
+    sim_matrix: torch.Tensor,
+    y_train: torch.Tensor,
+    k: int,
+    num_classes: int = 10,
+) -> torch.Tensor:
+    """
+    Kosinüs benzerlik matrisi (M, N_train) üzerinden en yakın k komşuyla çoğunluk oyu uygular;
+    eşit oy alan sınıflar arasından EN YAKIN KOMŞUSU DAHA BENZER olan sınıfı seçer (PROTOCOL.md 5.2).
+    """
+    k_int = int(k)
+    assert sim_matrix.ndim == 2 and y_train.ndim == 1 and sim_matrix.shape[1] == len(y_train)
+    assert 1 <= k_int <= len(y_train), f"Geçersiz k={k_int} (n_train={len(y_train)})"
+
+    if k_int == 1:
+        return y_train[sim_matrix.argmax(dim=1)].to(dtype=torch.int64)
+
+    top_sim, top_idx = torch.topk(sim_matrix, k=k_int, dim=1, largest=True, sorted=True)
+    top_etiketler = y_train[top_idx]  # (M, k)
+
+    sinif_araligi = torch.arange(num_classes, device=sim_matrix.device).view(1, 1, num_classes)
+    sinif_maskesi = top_etiketler.unsqueeze(-1) == sinif_araligi  # (M, k, C)
+    oy_sayilari = sinif_maskesi.sum(dim=1)  # (M, C), int64
+
+    taban_deger = torch.full((1, 1, 1), -2.0, dtype=top_sim.dtype, device=sim_matrix.device)
+    en_yakin_benzerlik = torch.where(sinif_maskesi, top_sim.unsqueeze(-1), taban_deger).max(dim=1).values
+
+    # Tamsayı oy sayısı baskındır; [-1, 1] benzerliği (0, 1) aralığına ölçeklenerek eşitliği kayıpsız kırar
+    birlesik_skor = oy_sayilari.to(dtype=torch.float64) + (
+        en_yakin_benzerlik.to(dtype=torch.float64) + 2.0
+    ) * 0.25
+    return birlesik_skor.argmax(dim=1).to(dtype=torch.int64)
+
+
+def select_best_k_candidate(
+    candidate_records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """
+    Aday k sonuçları arasından doğrulama doğruluğu en yüksek olanı seçer;
+    eşitlikte DAHA KÜÇÜK k seçilir (PROTOCOL.md 5.2).
+    """
+    assert len(candidate_records) > 0, "k aday listesi boş olamaz."
+    return dict(
+        max(
+            candidate_records,
+            key=lambda kayit: (
+                int(kayit["val_correct"]) if "val_correct" in kayit else float(kayit["val_acc"]),
+                -int(kayit["k"]),
+            ),
+        )
+    )
+
+
+def run_knn_search(
+    run_id: str,
+    shots: str,
+    x_train: torch.Tensor,
+    y_train: torch.Tensor,
+    x_val: torch.Tensor,
+    y_val: torch.Tensor,
+    x_test: torch.Tensor,
+    y_test: torch.Tensor,
+    k_grid: Sequence[int] = KNN_K_GRID,
+    num_classes: int = 10,
+) -> dict[str, Any]:
+    """
+    Öznitelikleri L2-normalize eder (standartlaştırma yapılmaz), izinli k adaylarını tam doğrulama
+    kümesinde değerlendirir, eşitlikte küçük k kuralıyla en iyi k'yı seçer ve test kümesinde
+    YALNIZCA BİR KEZ değerlendirir (PROTOCOL.md 0.3, 5.2, 5.3, 10 v1.6).
+    """
+    device = x_train.device
+    aday_klar = get_allowed_knn_ks(shots=shots, k_grid=k_grid)
+    n_val = int(len(y_val))
+    n_test = int(len(y_test))
+    assert n_val > 0 and n_test > 0
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t_egitim_bas = time.perf_counter()
+
+    with torch.no_grad():
+        x_train_norm = F.normalize(x_train, p=2.0, dim=1, eps=1e-12)
+        x_val_norm = F.normalize(x_val, p=2.0, dim=1, eps=1e-12)
+        sim_val = x_val_norm @ x_train_norm.t()
+        if not bool(torch.isfinite(sim_val).all()):
+            raise RuntimeError(f"{run_id} kNN doğrulama benzerlik matrisinde NaN/Inf!")
+
+        adaylar: list[dict[str, Any]] = []
+        for k_degeri in aday_klar:
+            val_preds = knn_cosine_vote_predict(sim_val, y_train, k=k_degeri, num_classes=num_classes)
+            val_dogru = int((val_preds == y_val).sum().item())
+            adaylar.append(
+                {
+                    "k": int(k_degeri),
+                    "val_correct": val_dogru,
+                    "val_acc": float(val_dogru / n_val),
+                }
+            )
+
+        en_iyi = select_best_k_candidate(adaylar)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    train_time_s = float(time.perf_counter() - t_egitim_bas)
+
+    secilen_k = int(en_iyi["k"])
+
+    # Test kümesi YALNIZCA BİR KEZ, seçilen k ile değerlendirilir
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t_test_bas = time.perf_counter()
+
+    with torch.no_grad():
+        x_test_norm = F.normalize(x_test, p=2.0, dim=1, eps=1e-12)
+        sim_test = x_test_norm @ x_train_norm.t()
+        if not bool(torch.isfinite(sim_test).all()):
+            raise RuntimeError(f"{run_id} kNN test benzerlik matrisinde NaN/Inf!")
+        test_preds_t = knn_cosine_vote_predict(sim_test, y_train, k=secilen_k, num_classes=num_classes)
+        test_dogru = int((test_preds_t == y_test).sum().item())
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    infer_time_s = float(time.perf_counter() - t_test_bas)
+
+    test_preds_np = test_preds_t.cpu().numpy().astype(np.int64, copy=False)
+    y_test_np = y_test.cpu().numpy()
+    test_acc = float(test_dogru / n_test)
+    test_macro_f1 = float(f1_score(y_test_np, test_preds_np, average="macro"))
+
+    return {
+        "best_k": secilen_k,
+        "val_acc": float(en_iyi["val_acc"]),
+        "test_acc": test_acc,
+        "test_macro_f1": test_macro_f1,
+        "test_preds": test_preds_np,
+        "train_time_s": train_time_s,
+        "infer_time_s": infer_time_s,
+    }
+
+# %%
+# 4.4 E1–E4 580 koşu matrisi, grup bazlı atomik devam ettirme (resume) ve complexity.csv güncelleme tanımları
+
+
+def validate_knn_predictions_file(
+    pred_path: Path,
+    expected_rows: int,
+    num_classes: int = 10,
+) -> bool:
+    """kNN tahmin dosyasının (N_test,) tamsayı dtype ve 0..num_classes-1 aralığında olduğunu denetler."""
+    if not pred_path.is_file():
+        return False
+    try:
+        arr = np.load(pred_path)
+    except Exception:
+        return False
+    if arr.ndim != 1 or arr.shape != (int(expected_rows),):
+        return False
+    if not np.issubdtype(arr.dtype, np.integer):
+        return False
+    if len(arr) == 0:
+        return False
+    return bool(int(arr.min()) >= 0 and int(arr.max()) < int(num_classes))
+
+
+def get_split_and_fewshot_indices(
+    split: str,
+    shots: str,
+    seed: int,
+    random_test_idx: np.ndarray,
+    random_splits: Mapping[int, Mapping[str, np.ndarray]],
+    geo_test_info: Mapping[str, Any],
+    geo_splits: Mapping[int, Mapping[str, Any]],
+    fewshot_random: Mapping[int, Mapping[str, np.ndarray]],
+    fewshot_geo: Mapping[int, Mapping[str, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Verilen (split, shots, seed) koşulu için (train_idx, val_idx, test_idx) dizilerini döndürür.
+    Coğrafi bölmede 'excluded' indekslerin hiçbir kümede yer almadığını doğrular.
+    """
+    shots_str = str(shots)
+    seed_int = int(seed)
+
+    if split == "random":
+        test_idx = np.asarray(random_test_idx, dtype=np.int64)
+        val_idx = np.asarray(random_splits[seed_int]["val"], dtype=np.int64)
+        if shots_str == "all":
+            train_idx = np.asarray(random_splits[seed_int]["train"], dtype=np.int64)
+        else:
+            train_idx = np.asarray(fewshot_random[seed_int][shots_str], dtype=np.int64)
+        return train_idx, val_idx, test_idx
+
+    if split == "geo":
+        test_idx = np.asarray(geo_test_info["test"], dtype=np.int64)
+        excluded_idx = np.asarray(geo_test_info.get("excluded", []), dtype=np.int64)
+        val_idx = np.asarray(geo_splits[seed_int]["val"], dtype=np.int64)
+        if shots_str == "all":
+            train_idx = np.asarray(geo_splits[seed_int]["train"], dtype=np.int64)
+        else:
+            train_idx = np.asarray(fewshot_geo[seed_int][shots_str], dtype=np.int64)
+
+        if len(excluded_idx) > 0:
+            yasak_kume = set(excluded_idx.tolist())
+            assert yasak_kume.isdisjoint(train_idx.tolist()), "E4 excluded indeks train kümesine sızdı!"
+            assert yasak_kume.isdisjoint(val_idx.tolist()), "E4 excluded indeks val kümesine sızdı!"
+            assert yasak_kume.isdisjoint(test_idx.tolist()), "E4 excluded indeks test kümesine sızdı!"
+        return train_idx, val_idx, test_idx
+
+    raise ValueError(f"Geçersiz bölme türü: {split}")
+
+
+def build_frozen_experiment_specs(
+    seeds: Sequence[int] = FROZEN_SEEDS,
+) -> list[dict[str, Any]]:
+    """
+    PROTOCOL.md Bölüm 7 ve 12 (v1.6) uyarınca E1–E4 dondurulmuş öznitelik deneylerinin
+    580 benzersiz koşu tanımını her öznitelik matrisi yalnızca bir kez okunacak sırada üretir.
+    """
+    gorevler: list[dict[str, Any]] = []
+
+    def _ekle(
+        experiment: str,
+        model: str,
+        resolution: int,
+        split: str,
+        shots_list: Sequence[str],
+    ) -> None:
+        feat_dim = int(FROZEN_MODEL_SPECS[model]["feature_dim"])
+        for classifier in ("lp", "knn"):
+            for shots in shots_list:
+                shots_str = str(shots)
+                etkin_exp = (
+                    "E1"
+                    if (experiment == "E1_E2" and shots_str == "all")
+                    else ("E2" if experiment == "E1_E2" else experiment)
+                )
+                for s in seeds:
+                    seed_int = int(s)
+                    gorevler.append(
+                        {
+                            "run_id": make_run_id(
+                                model=model,
+                                resolution=resolution,
+                                split=split,
+                                shots=shots_str,
+                                classifier=classifier,
+                                seed=seed_int,
+                            ),
+                            "experiment": etkin_exp,
+                            "model": model,
+                            "resolution": int(resolution),
+                            "split": split,
+                            "shots": shots_str,
+                            "classifier": classifier,
+                            "seed": seed_int,
+                            "feature_dim": feat_dim,
+                        }
+                    )
+
+    # 224 px matrisleri: önce E1+E2 (random), hemen ardından E4 (geo) -> matris başına tek okuma
+    for m_224 in ("dinov3_sat", "dinov3_web", "clip"):
+        _ekle("E1_E2", m_224, 224, "random", ["all", "1", "5", "10", "100"])
+        _ekle("E4", m_224, 224, "geo", ["all", "10"])
+
+    # 64 ve 128 px matrisleri: E3 ek hücreleri (random, all ve 10)
+    for m_coz in ("dinov3_sat", "dinov3_web"):
+        for coz in (64, 128):
+            _ekle("E3", m_coz, coz, "random", ["all", "10"])
+
+    return gorevler
+
+
+def _load_runs_and_lp_conv_state(
+    runs_csv_path: Path,
+    lp_conv_csv_path: Path,
+    expected_lambda_count: int = len(LP_LAMBDA_GRID),
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """
+    Mevcut runs.csv satırlarını ve lp_convergence.csv içinde tam 7 geçerli satırı bulunan
+    LP run_id kümesini belleğe okur.
+    """
+    runs_haritasi: dict[str, dict[str, Any]] = {}
+    if runs_csv_path.is_file():
+        r_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+        # Aynı run_id birden fazla kez görünüyorsa bozuk kabul edilir ve haritaya alınmaz
+        tekrar_sayilari = r_df["run_id"].value_counts()
+        for satir in r_df.to_dict(orient="records"):
+            rid = str(satir["run_id"])
+            if int(tekrar_sayilari.get(rid, 0)) == 1:
+                runs_haritasi[rid] = satir
+
+    gecerli_lp_conv_seti: set[str] = set()
+    if lp_conv_csv_path.is_file():
+        c_df = pd.read_csv(lp_conv_csv_path, dtype={"run_id": str})
+        if len(c_df) > 0:
+            for rid, alt_df in c_df.groupby("run_id"):
+                if len(alt_df) != int(expected_lambda_count):
+                    continue
+                sayisal = alt_df[["lambda", "val_acc", "n_iter", "func_evals", "final_loss"]].to_numpy(
+                    dtype=np.float64
+                )
+                secilen_adet = int(alt_df["selected"].astype(bool).sum())
+                if bool(np.isfinite(sayisal).all()) and secilen_adet == 1:
+                    gecerli_lp_conv_seti.add(str(rid))
+
+    return runs_haritasi, gecerli_lp_conv_seti
+
+
+def is_frozen_run_complete(
+    spec: Mapping[str, Any],
+    expected_n_test: int,
+    runs_map: Mapping[str, Mapping[str, Any]],
+    valid_lp_conv_ids: set[str],
+    pred_dir: Path,
+    num_classes: int = 10,
+) -> bool:
+    """
+    Tek bir dondurulmuş öznitelik koşusunun tamamlanmış olup olmadığını denetler:
+    - runs.csv satırı var ve metrikleri sonlu,
+    - LP ise converged dolu, lp_convergence.csv içinde 7 geçerli satırı var ve (N_test, 10) float32 olasılık dosyası geçerli,
+    - kNN ise (N_test,) int64 tahmin dosyası geçerli.
+    """
+    rid = str(spec["run_id"])
+    siniflandirici = str(spec["classifier"])
+    if rid not in runs_map:
+        return False
+
+    satir = runs_map[rid]
+    try:
+        metrikler = np.array(
+            [float(satir["val_acc"]), float(satir["test_acc"]), float(satir["test_macro_f1"])],
+            dtype=np.float64,
+        )
+    except Exception:
+        return False
+    if not bool(np.isfinite(metrikler).all()):
+        return False
+
+    pred_yolu = pred_dir / f"{rid}.npy"
+    if siniflandirici == "lp":
+        if pd.isna(satir.get("converged")):
+            return False
+        if rid not in valid_lp_conv_ids:
+            return False
+        return validate_prediction_probs_file(
+            pred_path=pred_yolu,
+            expected_rows=int(expected_n_test),
+            num_classes=num_classes,
+        )
+
+    if siniflandirici == "knn":
+        return validate_knn_predictions_file(
+            pred_path=pred_yolu,
+            expected_rows=int(expected_n_test),
+            num_classes=num_classes,
+        )
+
+    return False
+
+
+def save_single_prediction_atomic(pred_array: np.ndarray, pred_path: Path) -> None:
+    """Tek bir koşunun tahmin dizisini geçici dosyaya yazıp os.replace ile atomik taşır."""
+    pred_path.parent.mkdir(parents=True, exist_ok=True)
+    gecici = pred_path.with_name(pred_path.stem + "_tmp.npy")
+    np.save(gecici, pred_array)
+    os.replace(gecici, pred_path)
+
+
+def flush_frozen_group_outputs(
+    new_run_rows: Sequence[Mapping[str, Any]],
+    new_lp_conv_rows: Sequence[Mapping[str, Any]],
+    runs_csv_path: Path,
+    lp_conv_csv_path: Path,
+) -> pd.DataFrame:
+    """
+    Bir (model, resolution, split, classifier) grubunun tamamlanan koşularını PROTOCOL.md 12 (v1.6)
+    sırasıyla atomik olarak diske yazar:
+    1) (LP ise) önce results/lp_convergence.csv güncellenir,
+    2) EN SON results/runs.csv güncellenir (Faz 3 ResNet-18 satırları ve diğer tüm run_id'ler korunur).
+    """
+    assert len(new_run_rows) > 0
+    guncellenen_idler = {str(r["run_id"]) for r in new_run_rows}
+
+    if len(new_lp_conv_rows) > 0:
+        lp_conv_csv_path.parent.mkdir(parents=True, exist_ok=True)
+        yeni_conv_df = pd.DataFrame(list(new_lp_conv_rows), columns=LP_CONVERGENCE_COLUMNS)
+        if lp_conv_csv_path.is_file():
+            eski_conv_df = pd.read_csv(lp_conv_csv_path, dtype={"run_id": str})
+            korunan_conv_df = eski_conv_df[~eski_conv_df["run_id"].isin(guncellenen_idler)]
+            birlesik_conv_df = pd.concat([korunan_conv_df, yeni_conv_df], ignore_index=True)
+        else:
+            birlesik_conv_df = yeni_conv_df
+        gecici_conv = lp_conv_csv_path.with_suffix(".csv.tmp")
+        birlesik_conv_df.to_csv(gecici_conv, index=False)
+        os.replace(gecici_conv, lp_conv_csv_path)
+
+    runs_csv_path.parent.mkdir(parents=True, exist_ok=True)
+    yeni_runs_df = pd.DataFrame([dict(r) for r in new_run_rows], columns=RUNS_COLUMNS)
+    if runs_csv_path.is_file():
+        eski_runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+        korunan_runs_df = eski_runs_df[~eski_runs_df["run_id"].isin(guncellenen_idler)]
+        birlesik_runs_df = pd.concat([korunan_runs_df, yeni_runs_df], ignore_index=True)
+    else:
+        birlesik_runs_df = yeni_runs_df
+    gecici_runs = runs_csv_path.with_suffix(".csv.tmp")
+    birlesik_runs_df.to_csv(gecici_runs, index=False)
+    os.replace(gecici_runs, runs_csv_path)
+    return birlesik_runs_df
+
+
+def update_complexity_with_e1_times(
+    runs_df: pd.DataFrame,
+    complexity_csv_path: Path,
+) -> pd.DataFrame | None:
+    """
+    E1 (random, 224 px, shots='all', seed=0) LP ve kNN sürelerini complexity.csv içindeki
+    YALNIZCA 224 px dondurulmuş model satırlarına (dinov3_sat, dinov3_web, clip) yazar;
+    64/128 px satırları ve resnet18 satırı korunur (PROTOCOL.md 10 v1.6).
+    """
+    if not complexity_csv_path.is_file():
+        return None
+
+    comp_df = pd.read_csv(complexity_csv_path)
+    degisiklik_yapildi = False
+
+    for model_key in ("dinov3_sat", "dinov3_web", "clip"):
+        satir_mask = (comp_df["model"].astype(str) == model_key) & (
+            comp_df["resolution"].astype(int) == 224
+        )
+        if not bool(satir_mask.any()):
+            continue
+
+        lp_rid = make_run_id(model_key, 224, "random", "all", "lp", 0)
+        knn_rid = make_run_id(model_key, 224, "random", "all", "knn", 0)
+
+        lp_satir = runs_df[runs_df["run_id"] == lp_rid]
+        knn_satir = runs_df[runs_df["run_id"] == knn_rid]
+
+        if len(lp_satir) == 1:
+            comp_df.loc[satir_mask, "lp_train_time_s"] = round(float(lp_satir.iloc[0]["train_time_s"]), 4)
+            comp_df.loc[satir_mask, "lp_infer_time_s"] = round(float(lp_satir.iloc[0]["infer_time_s"]), 4)
+            degisiklik_yapildi = True
+        if len(knn_satir) == 1:
+            comp_df.loc[satir_mask, "knn_train_time_s"] = round(float(knn_satir.iloc[0]["train_time_s"]), 4)
+            comp_df.loc[satir_mask, "knn_infer_time_s"] = round(float(knn_satir.iloc[0]["infer_time_s"]), 4)
+            degisiklik_yapildi = True
+
+    if degisiklik_yapildi:
+        gecici = complexity_csv_path.with_suffix(".csv.tmp")
+        comp_df.to_csv(gecici, index=False)
+        os.replace(gecici, complexity_csv_path)
+
+    return comp_df
+
+
+def run_frozen_experiments_suite(
+    features_dir: Path,
+    index_df: pd.DataFrame | None,
+    random_test_idx: np.ndarray | None,
+    random_splits: Mapping[int, Mapping[str, np.ndarray]],
+    geo_test_info: Mapping[str, Any] | None,
+    geo_splits: Mapping[int, Mapping[str, Any]],
+    fewshot_random: Mapping[int, Mapping[str, np.ndarray]],
+    fewshot_geo: Mapping[int, Mapping[str, np.ndarray]],
+    runs_csv_path: Path,
+    lp_conv_csv_path: Path,
+    pred_dir: Path,
+    complexity_csv_path: Path,
+    experiment_specs: Sequence[Mapping[str, Any]] | None = None,
+    expected_feature_rows: int = TOTAL_IMAGES,
+) -> tuple[bool, pd.DataFrame | None, pd.DataFrame | None]:
+    """
+    Faz 4'ün 580 dondurulmuş öznitelik koşusunu (LP ve kNN; E1–E4) grup bazlı atomik resume
+    mimarisiyle çalıştırır:
+    - Çalıştırmadan önce girdi öznitelik matrislerinin şekil ve sonluluğunu doğrular.
+    - Tamamlanmış koşuları atlar; eksik/yarım koşuları çalıştırır.
+    - Sonunda complexity.csv E1 seed 0 sürelerini günceller ve yakınsama/doğruluk özetini yazdırır.
+    """
+    gorevler = (
+        [dict(g) for g in experiment_specs]
+        if experiment_specs is not None
+        else build_frozen_experiment_specs()
+    )
+    n_random_test = int(len(random_test_idx)) if random_test_idx is not None else RANDOM_TEST_SIZE
+    n_geo_test = int(len(geo_test_info["test"])) if geo_test_info is not None else 4061
+
+    runs_map, valid_lp_conv_ids = _load_runs_and_lp_conv_state(runs_csv_path, lp_conv_csv_path)
+
+    eksik_gorevler = [
+        g
+        for g in gorevler
+        if not is_frozen_run_complete(
+            spec=g,
+            expected_n_test=(n_random_test if g["split"] == "random" else n_geo_test),
+            runs_map=runs_map,
+            valid_lp_conv_ids=valid_lp_conv_ids,
+            pred_dir=pred_dir,
+            num_classes=len(CLASS_NAMES),
+        )
+    ]
+
+    if not eksik_gorevler:
+        print(f"=== Faz 4 Dondurulmuş Öznitelik Deneyleri Tamamlanmış ({len(gorevler)}/{len(gorevler)} koşu diskte mevcut) ===")
+        runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+        lp_conv_df = pd.read_csv(lp_conv_csv_path, dtype={"run_id": str}) if lp_conv_csv_path.is_file() else None
+        update_complexity_with_e1_times(runs_df, complexity_csv_path)
+        return True, runs_df, lp_conv_df
+
+    gerekli_matris_ciftleri = sorted({(str(g["model"]), int(g["resolution"])) for g in eksik_gorevler})
+    eksik_matrisler = [
+        f"{m}_{r}.npy"
+        for m, r in gerekli_matris_ciftleri
+        if not (features_dir / f"{m}_{r}.npy").is_file()
+    ]
+
+    if not torch.cuda.is_available() or len(eksik_matrisler) > 0:
+        sebep = []
+        if not torch.cuda.is_available():
+            sebep.append("GPU (CUDA) algılanmadı")
+        if len(eksik_matrisler) > 0:
+            sebep.append(f"öznitelik matrisleri eksik ({len(eksik_matrisler)} dosya)")
+        print(
+            f"BİLGİ: {' ve '.join(sebep)}; Faz 4 dondurulmuş öznitelik koşuları "
+            f"({len(eksik_gorevler)}/{len(gorevler)} eksik) atlandı."
+        )
+        mevcut_runs = (
+            pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+            if runs_csv_path.is_file()
+            else None
+        )
+        mevcut_conv = (
+            pd.read_csv(lp_conv_csv_path, dtype={"run_id": str})
+            if lp_conv_csv_path.is_file()
+            else None
+        )
+        return False, mevcut_runs, mevcut_conv
+
+    if (
+        index_df is None
+        or random_test_idx is None
+        or not random_splits
+        or geo_test_info is None
+        or not geo_splits
+        or not fewshot_random
+        or not fewshot_geo
+    ):
+        raise RuntimeError("Faz 4 için splits/ dosyalarının tamamı yüklü olmalıdır!")
+
+    # Girdi öznitelik matrislerinin şekil ve NaN/Inf kontrolü (Faz 2 doğrulayıcısıyla)
+    print("=== Faz 4 Öncesi Öznitelik Matrisleri Doğrulanıyor ===")
+    for m_adi, coz in gerekli_matris_ciftleri:
+        m_yolu = features_dir / f"{m_adi}_{coz}.npy"
+        beklenen_d = int(FROZEN_MODEL_SPECS[m_adi]["feature_dim"])
+        validate_saved_feature_matrix(
+            matrix_path=m_yolu,
+            expected_rows=expected_feature_rows,
+            expected_dim=beklenen_d,
+        )
+    print(f"  Doğrulandı: {len(gerekli_matris_ciftleri)} öznitelik matrisi sonlu ve geçerli.")
+
+    device = torch.device("cuda")
+    all_labels_np = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+    all_labels_gpu = torch.as_tensor(all_labels_np, dtype=torch.long, device=device)
+
+    # Görevleri matris (model, resolution) ve alt grup (split, classifier) bazında grupla
+    matris_sirasi: list[tuple[str, int]] = []
+    matris_gruplari: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for g in gorevler:
+        anahtar = (str(g["model"]), int(g["resolution"]))
+        if anahtar not in matris_gruplari:
+            matris_sirasi.append(anahtar)
+            matris_gruplari[anahtar] = []
+        matris_gruplari[anahtar].append(g)
+
+    print(
+        f"\n=== Faz 4 Başlatılıyor: {len(gorevler) - len(eksik_gorevler)} tamamlanmış, "
+        f"{len(eksik_gorevler)} çalıştırılacak ==="
+    )
+
+    for m_adi, coz in matris_sirasi:
+        m_gorevleri = matris_gruplari[(m_adi, coz)]
+        m_eksikler = [
+            g
+            for g in m_gorevleri
+            if not is_frozen_run_complete(
+                spec=g,
+                expected_n_test=(n_random_test if g["split"] == "random" else n_geo_test),
+                runs_map=runs_map,
+                valid_lp_conv_ids=valid_lp_conv_ids,
+                pred_dir=pred_dir,
+                num_classes=len(CLASS_NAMES),
+            )
+        ]
+        if not m_eksikler:
+            print(f"  Atlandı (tüm koşular tam): {m_adi}_{coz} ({len(m_gorevleri)} koşu)")
+            continue
+
+        # Matrisi bir kez GPU belleğine yükle (~110-221 MB)
+        ham_matris = np.load(features_dir / f"{m_adi}_{coz}.npy")
+        feat_gpu = torch.as_tensor(ham_matris, dtype=torch.float32, device=device)
+        del ham_matris
+
+        try:
+            # (split, classifier) bazında alt gruplar (grup başına 20 veya 50 koşu)
+            alt_grup_sirasi: list[tuple[str, str]] = []
+            alt_gruplar: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for g in m_gorevleri:
+                alt_k = (str(g["split"]), str(g["classifier"]))
+                if alt_k not in alt_gruplar:
+                    alt_grup_sirasi.append(alt_k)
+                    alt_gruplar[alt_k] = []
+                alt_gruplar[alt_k].append(g)
+
+            for bolme_adi, sinif_adi in alt_grup_sirasi:
+                grup_gorevleri = alt_gruplar[(bolme_adi, sinif_adi)]
+                beklenen_nt = n_random_test if bolme_adi == "random" else n_geo_test
+                grup_eksik = [
+                    g
+                    for g in grup_gorevleri
+                    if not is_frozen_run_complete(
+                        spec=g,
+                        expected_n_test=beklenen_nt,
+                        runs_map=runs_map,
+                        valid_lp_conv_ids=valid_lp_conv_ids,
+                        pred_dir=pred_dir,
+                        num_classes=len(CLASS_NAMES),
+                    )
+                ]
+                if not grup_eksik:
+                    continue
+
+                yeni_run_satirlari: list[dict[str, Any]] = []
+                yeni_conv_satirlari: list[dict[str, Any]] = []
+                t_grup_bas = time.perf_counter()
+
+                for g in tqdm(
+                    grup_eksik,
+                    desc=f"Faz 4: {m_adi}_{coz} | {bolme_adi} | {sinif_adi}",
+                    leave=False,
+                ):
+                    rid = str(g["run_id"])
+                    shots_str = str(g["shots"])
+                    seed_int = int(g["seed"])
+                    feat_dim = int(g["feature_dim"])
+
+                    tr_idx, va_idx, te_idx = get_split_and_fewshot_indices(
+                        split=bolme_adi,
+                        shots=shots_str,
+                        seed=seed_int,
+                        random_test_idx=random_test_idx,
+                        random_splits=random_splits,
+                        geo_test_info=geo_test_info,
+                        geo_splits=geo_splits,
+                        fewshot_random=fewshot_random,
+                        fewshot_geo=fewshot_geo,
+                    )
+                    tr_t = torch.tensor(tr_idx, dtype=torch.long, device=device)
+                    va_t = torch.tensor(va_idx, dtype=torch.long, device=device)
+                    te_t = torch.tensor(te_idx, dtype=torch.long, device=device)
+
+                    x_tr, y_tr = feat_gpu[tr_t], all_labels_gpu[tr_t]
+                    x_va, y_va = feat_gpu[va_t], all_labels_gpu[va_t]
+                    x_te, y_te = feat_gpu[te_t], all_labels_gpu[te_t]
+
+                    if sinif_adi == "lp":
+                        lp_sonuc = run_linear_probe_search(
+                            run_id=rid,
+                            x_train=x_tr,
+                            y_train=y_tr,
+                            x_val=x_va,
+                            y_val=y_va,
+                            x_test=x_te,
+                            y_test=y_te,
+                            lambdas=LP_LAMBDA_GRID,
+                            num_classes=len(CLASS_NAMES),
+                            max_iter=LP_MAX_ITER,
+                        )
+                        # 1) Önce koşunun tahmin dosyası atomik olarak yazılır
+                        save_single_prediction_atomic(lp_sonuc["test_probs"], pred_dir / f"{rid}.npy")
+                        yeni_conv_satirlari.extend(lp_sonuc["convergence_rows"])
+                        yeni_run_satirlari.append(
+                            {
+                                "run_id": rid,
+                                "experiment": str(g["experiment"]),
+                                "split": bolme_adi,
+                                "model": m_adi,
+                                "resolution": int(coz),
+                                "shots": shots_str,
+                                "classifier": "lp",
+                                "seed": seed_int,
+                                "hparam_name": "lambda",
+                                "hparam_value": float(lp_sonuc["best_lambda"]),
+                                "n_train": int(len(tr_idx)),
+                                "feature_dim": feat_dim,
+                                "val_acc": float(lp_sonuc["val_acc"]),
+                                "test_acc": float(lp_sonuc["test_acc"]),
+                                "test_macro_f1": float(lp_sonuc["test_macro_f1"]),
+                                "train_time_s": round(float(lp_sonuc["train_time_s"]), 4),
+                                "infer_time_s": round(float(lp_sonuc["infer_time_s"]), 4),
+                                "converged": bool(lp_sonuc["converged"]),
+                            }
+                        )
+                    else:
+                        knn_sonuc = run_knn_search(
+                            run_id=rid,
+                            shots=shots_str,
+                            x_train=x_tr,
+                            y_train=y_tr,
+                            x_val=x_va,
+                            y_val=y_va,
+                            x_test=x_te,
+                            y_test=y_te,
+                            k_grid=KNN_K_GRID,
+                            num_classes=len(CLASS_NAMES),
+                        )
+                        save_single_prediction_atomic(knn_sonuc["test_preds"], pred_dir / f"{rid}.npy")
+                        yeni_run_satirlari.append(
+                            {
+                                "run_id": rid,
+                                "experiment": str(g["experiment"]),
+                                "split": bolme_adi,
+                                "model": m_adi,
+                                "resolution": int(coz),
+                                "shots": shots_str,
+                                "classifier": "knn",
+                                "seed": seed_int,
+                                "hparam_name": "k",
+                                "hparam_value": int(knn_sonuc["best_k"]),
+                                "n_train": int(len(tr_idx)),
+                                "feature_dim": feat_dim,
+                                "val_acc": float(knn_sonuc["val_acc"]),
+                                "test_acc": float(knn_sonuc["test_acc"]),
+                                "test_macro_f1": float(knn_sonuc["test_macro_f1"]),
+                                "train_time_s": round(float(knn_sonuc["train_time_s"]), 4),
+                                "infer_time_s": round(float(knn_sonuc["infer_time_s"]), 4),
+                                "converged": np.nan,
+                            }
+                        )
+
+                # Grup sonunda önce lp_convergence.csv, EN SON runs.csv atomik olarak yazılır
+                flush_frozen_group_outputs(
+                    new_run_rows=yeni_run_satirlari,
+                    new_lp_conv_rows=yeni_conv_satirlari,
+                    runs_csv_path=runs_csv_path,
+                    lp_conv_csv_path=lp_conv_csv_path,
+                )
+                for r_satir in yeni_run_satirlari:
+                    runs_map[str(r_satir["run_id"])] = r_satir
+                    if sinif_adi == "lp":
+                        valid_lp_conv_ids.add(str(r_satir["run_id"]))
+
+                grup_sn = time.perf_counter() - t_grup_bas
+                ort_acc = float(np.mean([r["test_acc"] for r in yeni_run_satirlari]))
+                print(
+                    f"  Grup tamamlandı: {m_adi}_{coz} | {bolme_adi:6s} | {sinif_adi:3s} | "
+                    f"{len(yeni_run_satirlari):2d} koşu | ort. test_acc={ort_acc:.4f} | süre={grup_sn:.1f} sn"
+                )
+        finally:
+            del feat_gpu
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+    lp_conv_df = pd.read_csv(lp_conv_csv_path, dtype={"run_id": str}) if lp_conv_csv_path.is_file() else None
+    update_complexity_with_e1_times(runs_df, complexity_csv_path)
+    return True, runs_df, lp_conv_df
+
 # %% [markdown]
 # ## 5. Eğitim
 #
@@ -3422,6 +4473,69 @@ if ALL_RUNS_DF is not None:
         print("\n=== ResNet-18 Baseline Özet Tablosu (Rastgele Bölme, 224 px) ===")
         print(_rn_ozet.to_string(index=False))
 
+# %%
+# 5.2 Faz 4 — Dondurulmuş öznitelikler üzerinde E1–E4 (LP ve kNN, 580 koşu) çalıştırılması (PROTOCOL.md 5, 7, 10, 12)
+
+FROZEN_EXP_READY, ALL_RUNS_DF, LP_CONVERGENCE_DF = run_frozen_experiments_suite(
+    features_dir=FEATURES_DIR,
+    index_df=INDEX_DF,
+    random_test_idx=RANDOM_TEST_IDX,
+    random_splits=RANDOM_SPLITS,
+    geo_test_info=GEO_TEST_INFO,
+    geo_splits=GEO_SPLITS,
+    fewshot_random=FEWSHOT_RANDOM,
+    fewshot_geo=FEWSHOT_GEO,
+    runs_csv_path=RUNS_CSV_PATH,
+    lp_conv_csv_path=LP_CONVERGENCE_CSV_PATH,
+    pred_dir=PREDICTIONS_DIR,
+    complexity_csv_path=COMPLEXITY_CSV_PATH,
+)
+
+if LP_CONVERGENCE_DF is not None and len(LP_CONVERGENCE_DF) > 0:
+    _yakinsamayan_toplam = int((~LP_CONVERGENCE_DF["converged"].astype(bool)).sum())
+    _yakinsamayan_secilen = int(
+        (
+            LP_CONVERGENCE_DF["selected"].astype(bool)
+            & (~LP_CONVERGENCE_DF["converged"].astype(bool))
+        ).sum()
+    )
+    print(
+        f"\n=== LP Yakınsama Özeti (results/lp_convergence.csv) ===\n"
+        f"  Toplam (koşu, lambda) satırı : {len(LP_CONVERGENCE_DF)}\n"
+        f"  Yakınsamayan (koşu, lambda)  : {_yakinsamayan_toplam}\n"
+        f"  Seçilen lambda'sı yakınsamayan koşu sayısı: {_yakinsamayan_secilen}"
+    )
+
+if ALL_RUNS_DF is not None:
+    _dondurulmus_df = ALL_RUNS_DF[ALL_RUNS_DF["model"] != RESNET_MODEL_KEY].copy()
+    if len(_dondurulmus_df) > 0:
+        _shots_sira = {"1": 1, "5": 2, "10": 3, "100": 4, "all": 5}
+        _faz4_ozet = (
+            _dondurulmus_df.groupby(
+                ["experiment", "split", "model", "resolution", "shots", "classifier"],
+                as_index=False,
+            )
+            .agg(
+                kosu_sayisi=("seed", "count"),
+                test_acc_ort=("test_acc", "mean"),
+                test_acc_std=(
+                    "test_acc",
+                    lambda s: float(np.std(s, ddof=1)) if len(s) > 1 else 0.0,
+                ),
+            )
+        )
+        _faz4_ozet["_s_ord"] = _faz4_ozet["shots"].map(_shots_sira).fillna(99)
+        _faz4_ozet = _faz4_ozet.sort_values(
+            ["experiment", "split", "model", "resolution", "_s_ord", "classifier"],
+            kind="mergesort",
+        ).drop(columns=["_s_ord"])
+        print("\n=== Faz 4 Dondurulmuş Öznitelik Deneyleri Özeti (Bilgi Amaçlı) ===")
+        print(_faz4_ozet.to_string(index=False))
+
+if FROZEN_EXP_READY and COMPLEXITY_CSV_PATH.is_file():
+    print("\n=== Güncellenmiş Karmaşıklık Tablosu (results/complexity.csv) ===")
+    print(pd.read_csv(COMPLEXITY_CSV_PATH).to_string(index=False))
+
 # %% [markdown]
 # ## 6. Değerlendirme
 
@@ -3434,11 +4548,12 @@ if ALL_RUNS_DF is not None:
 # %% [markdown]
 # ## 9. Birim testleri
 #
-# Bu bölüm dört katmanlı doğrulama yapar:
-# 1. **Sentetik birim testleri (Grup 1–14):** Dosya veya GPU gerektirmeyen saf veri, bölme, coğrafi bloklama, few-shot, ön işleme, DINOv3 token havuzlama, öznitelik önbellek akışı ve ResNet-18 (mimari/parametreler, görüntü başına bağımsız veri artırma, CPU determinizmi, few-shot indeks birebirliği, koşu bazlı resume) testlerini her ortamda `assert` ile doğrular.
+# Bu bölüm beş katmanlı doğrulama yapar:
+# 1. **Sentetik birim testleri (Grup 1–20):** Dosya veya GPU gerektirmeyen saf veri, bölme, coğrafi bloklama, few-shot, ön işleme, DINOv3 token havuzlama, öznitelik önbellek akışı, ResNet-18 ve Faz 4 dondurulmuş öznitelik sınıflandırıcıları (yalnızca eğitimden standartlaştırma, L-BFGS vs scikit-learn eşdeğerliği, λ/k eşitlik kırma, kNN öz-sorgu ve en yakın komşu eşitlik kırma, coğrafi `excluded` dışlama, grup bazlı atomik resume) testlerini her ortamda `assert` ile doğrular.
 # 2. **Gerçek veri protokol testleri (`PROTOCOL.md` Bölüm 11, madde 1–6):** `splits/` dosyaları mevcutsa veri ve bölme kurallarını gerçek çıktılar üzerinde denetler.
 # 3. **Öznitelik ve model protokol testleri (`PROTOCOL.md` Bölüm 11, madde 7–10):** 7 öznitelik matrisi ve `results/model_checks.json` mevcutsa matris şekillerini, sonluluğu, determinizmi, DINOv3 parametre eşitliğini ve processor normalizasyon eşleşmesini doğrular.
 # 4. **ResNet-18 gerçek çıktı bütünlük testleri:** 25 koşunun tamamı mevcutsa `runs.csv`, `resnet_history.csv`, `predictions/resnet18_*.npy`, `complexity.csv` ve `resnet_ogrenme_egrileri.png` dosyalarını `assert` ile denetler.
+# 5. **Faz 4 E1–E4 gerçek çıktı bütünlük testleri:** 580 koşunun tamamı mevcutsa `runs.csv`, `lp_convergence.csv`, `predictions/*.npy` (LP olasılıkları ve kNN sınıf tahminleri) ve `complexity.csv` 224 px süre sütunlarını `assert` ile denetler.
 
 # %%
 # 9.1 Sentetik veri ve ön işleme birim testleri (GPU ve ham veri olmadan her ortamda çalışır)
@@ -4155,8 +5270,302 @@ def run_synthetic_unit_tests() -> None:
             )
             assert r_tamam_2 is True and calisan_run_idler == []
 
+    # 15) Faz 4 deney matrisi: 580 benzersiz koşu (60 E1 + 240 E2 + 160 E3 + 120 E4) ve ResNet ayrıklığı
+    faz4_gorevler = build_frozen_experiment_specs()
+    assert len(faz4_gorevler) == EXPECTED_FROZEN_RUN_COUNT == 580, (
+        f"Faz 4 koşu sayısı 580 olmalıydı, alınan: {len(faz4_gorevler)}"
+    )
+    faz4_idler = {g["run_id"] for g in faz4_gorevler}
+    assert len(faz4_idler) == 580, "Faz 4 run_id değerleri benzersiz değil!"
+    rn_idler = {g["run_id"] for g in build_resnet_run_specs()}
+    assert len(faz4_idler & rn_idler) == 0, "Faz 4 ve Faz 3 run_id kümeleri çakışıyor!"
+    exp_sayilari = pd.Series([g["experiment"] for g in faz4_gorevler]).value_counts().to_dict()
+    assert exp_sayilari == {"E2": 240, "E3": 160, "E4": 120, "E1": 60}, (
+        f"Deney dağılımı beklenenle uyuşmuyor: {exp_sayilari}"
+    )
+
+    # 16) PyTorch L-BFGS LP ile scikit-learn LogisticRegression (C = 1/(lambda*n)) doğruluk farkı <= 1 puan (PROTOCOL.md 5.1, 11)
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+
+    rng_lp = np.random.default_rng(2026)
+    n_lp_tr, n_lp_te, d_lp, c_lp = 2000, 500, 64, 10
+    merkezler = rng_lp.normal(0.0, 1.2, size=(c_lp, d_lp)).astype(np.float32)
+    y_lp_tr_np = rng_lp.integers(0, c_lp, size=n_lp_tr, dtype=np.int64)
+    y_lp_te_np = rng_lp.integers(0, c_lp, size=n_lp_te, dtype=np.int64)
+    x_lp_tr_np = merkezler[y_lp_tr_np] + rng_lp.normal(0.0, 1.5, size=(n_lp_tr, d_lp)).astype(np.float32)
+    x_lp_te_np = merkezler[y_lp_te_np] + rng_lp.normal(0.0, 1.5, size=(n_lp_te, d_lp)).astype(np.float32)
+
+    x_lp_tr_std, x_lp_te_std, _, _, _ = standardize_from_train(
+        torch.from_numpy(x_lp_tr_np),
+        torch.from_numpy(x_lp_te_np),
+    )
+    sk_scaler = StandardScaler()
+    sk_tr_std = sk_scaler.fit_transform(x_lp_tr_np)
+    sk_te_std = sk_scaler.transform(x_lp_te_np)
+    assert np.allclose(x_lp_tr_std.numpy(), sk_tr_std, atol=1e-5), "ddof=0 standartlaştırma StandardScaler ile uyuşmuyor!"
+
+    lam_test = 1e-3
+    pt_lp = fit_linear_probe_lbfgs(
+        x_train_std=x_lp_tr_std,
+        y_train=torch.from_numpy(y_lp_tr_np),
+        reg_lambda=lam_test,
+        num_classes=c_lp,
+        max_iter=1000,
+    )
+    assert pt_lp["converged"] is True
+    with torch.no_grad():
+        pt_preds = (x_lp_te_std @ pt_lp["W"].t() + pt_lp["b"]).argmax(dim=1).numpy()
+    pt_acc = float((pt_preds == y_lp_te_np).mean())
+
+    sk_clf = LogisticRegression(
+        C=1.0 / (lam_test * n_lp_tr),
+        solver="lbfgs",
+        max_iter=1000,
+    )
+    sk_clf.fit(sk_tr_std, y_lp_tr_np)
+    sk_acc = float((sk_clf.predict(sk_te_std) == y_lp_te_np).mean())
+    assert abs(pt_acc - sk_acc) <= 0.01, (
+        f"PyTorch LP ({pt_acc:.4f}) ve scikit-learn LP ({sk_acc:.4f}) farkı > 1 puan!"
+    )
+
+    # 17) LP sızıntısız standartlaştırma, std=0 -> 1 ve lambda eşitlik kırma (büyük lambda seçimi)
+    x_tr_sabit = torch.tensor([[1.0, 5.0], [3.0, 5.0], [5.0, 5.0]], dtype=torch.float32)
+    x_va_normal = torch.tensor([[2.0, 5.0]], dtype=torch.float32)
+    x_va_uc = torch.tensor([[1e9, -1e9]], dtype=torch.float32)
+    tr_n1, _, _, m1, s1 = standardize_from_train(x_tr_sabit, x_va_normal)
+    tr_n2, va_n2, _, m2, s2 = standardize_from_train(x_tr_sabit, x_va_uc)
+    assert torch.equal(m1, m2) and torch.equal(s1, s2) and torch.equal(tr_n1, tr_n2), (
+        "Doğrulama kümesi eğitim standartlaştırma istatistiklerine sızdı!"
+    )
+    assert float(s1[0, 1].item()) == 1.0 and torch.all(tr_n1[:, 1] == 0.0) and bool(torch.isfinite(va_n2).all())
+
+    secilen_lam_esit = select_best_lambda_candidate(
+        [
+            {"lambda": 1e-4, "val_correct": 80, "val_acc": 0.80},
+            {"lambda": 1e-1, "val_correct": 80, "val_acc": 0.80},
+            {"lambda": 1.0, "val_correct": 79, "val_acc": 0.79},
+        ]
+    )
+    assert secilen_lam_esit["lambda"] == 1e-1, "Eşit doğrulukta büyük lambda seçilmedi!"
+
+    # 18) kNN öz-sorgu (k=1), k <= K kısıtı, en yakın komşu eşitlik kırma ve küçük k seçimi (PROTOCOL.md 5.2, 11)
+    assert get_allowed_knn_ks("1") == [1]
+    assert get_allowed_knn_ks("5") == [1, 3, 5]
+    assert get_allowed_knn_ks("10") == [1, 3, 5, 10]
+    assert get_allowed_knn_ks("100") == [1, 3, 5, 10, 20, 50]
+    assert get_allowed_knn_ks("all") == [1, 3, 5, 10, 20, 50]
+
+    x_knn_egitim = F.normalize(torch.randn((30, 16), dtype=torch.float32), p=2.0, dim=1)
+    y_knn_egitim = torch.arange(30, dtype=torch.long) % 10
+    oz_benzerlik = x_knn_egitim @ x_knn_egitim.t()
+    oz_tahmin = knn_cosine_vote_predict(oz_benzerlik, y_knn_egitim, k=1, num_classes=10)
+    assert torch.equal(oz_tahmin, y_knn_egitim), "kNN (k=1) eğitim noktası sorgulandığında kendi sınıfını vermedi!"
+
+    # k=4 eşit oy testi: Sınıf 7 iki oy [0.96, 0.55] (toplam=1.51, maks=0.96); Sınıf 2 iki oy [0.89, 0.88] (toplam=1.77, maks=0.89)
+    # En yakın komşusu daha benzer olan Sınıf 7 (0.96 > 0.89) kazanmalıdır!
+    esitlik_sim = torch.tensor([[0.96, 0.89, 0.88, 0.55, 0.10]], dtype=torch.float32)
+    esitlik_etiket = torch.tensor([7, 2, 2, 7, 0], dtype=torch.long)
+    esitlik_tahmin = knn_cosine_vote_predict(esitlik_sim, esitlik_etiket, k=4, num_classes=10)
+    assert int(esitlik_tahmin.item()) == 7, (
+        f"kNN eşit oy kırma hatası: beklenen=7, alınan={int(esitlik_tahmin.item())}"
+    )
+
+    secilen_k_esit = select_best_k_candidate(
+        [
+            {"k": 3, "val_correct": 90, "val_acc": 0.90},
+            {"k": 10, "val_correct": 90, "val_acc": 0.90},
+            {"k": 1, "val_correct": 88, "val_acc": 0.88},
+        ]
+    )
+    assert secilen_k_esit["k"] == 3, "Eşit doğrulukta küçük k seçilmedi!"
+
+    # 19) Coğrafi bölme excluded dışlama kontrolü
+    tr_g, va_g, te_g = get_split_and_fewshot_indices(
+        split="geo",
+        shots="all",
+        seed=0,
+        random_test_idx=np.array([0], dtype=np.int64),
+        random_splits={0: {"train": np.array([1], dtype=np.int64), "val": np.array([2], dtype=np.int64)}},
+        geo_test_info={"test": np.array([6, 7], dtype=np.int64), "excluded": np.array([4, 5], dtype=np.int64)},
+        geo_splits={0: {"train": np.array([0, 1], dtype=np.int64), "val": np.array([2, 3], dtype=np.int64)}},
+        fewshot_random={0: {"1": np.array([1], dtype=np.int64)}},
+        fewshot_geo={0: {"1": np.array([0], dtype=np.int64)}},
+    )
+    assert set(tr_g.tolist()).isdisjoint({4, 5}) and set(va_g.tolist()).isdisjoint({4, 5}) and set(te_g.tolist()).isdisjoint({4, 5})
+
+    # 20) Faz 4 grup bazlı resume, lp_convergence 7-satır kontrolü, ResNet koruma ve complexity.csv 224px testi
+    with tempfile.TemporaryDirectory() as f4_tmp_str:
+        f4_tmp = Path(f4_tmp_str)
+        f4_feat = f4_tmp / "features"
+        f4_feat.mkdir(parents=True, exist_ok=True)
+        f4_runs = f4_tmp / "runs.csv"
+        f4_conv = f4_tmp / "lp_convergence.csv"
+        f4_pred = f4_tmp / "predictions"
+        f4_comp = f4_tmp / "complexity.csv"
+
+        rng_f4 = np.random.default_rng(123)
+        np.save(f4_feat / "dinov3_sat_224.npy", rng_f4.normal(size=(70, 2048)).astype(np.float32))
+        np.save(f4_feat / "dinov3_sat_64.npy", rng_f4.normal(size=(70, 2048)).astype(np.float32))
+
+        pd.DataFrame(
+            [
+                {
+                    "model": "dinov3_sat",
+                    "resolution": 64,
+                    "total_params": 303129600,
+                    "trainable_params": 0,
+                    "flops_per_image": 100,
+                    "throughput_img_per_s": 250.0,
+                    "feature_extract_time_s": 10.0,
+                    "lp_train_time_s": np.nan,
+                    "lp_infer_time_s": np.nan,
+                    "knn_train_time_s": np.nan,
+                    "knn_infer_time_s": np.nan,
+                },
+                {
+                    "model": "dinov3_sat",
+                    "resolution": 224,
+                    "total_params": 303129600,
+                    "trainable_params": 0,
+                    "flops_per_image": 400,
+                    "throughput_img_per_s": 23.0,
+                    "feature_extract_time_s": 40.0,
+                    "lp_train_time_s": np.nan,
+                    "lp_infer_time_s": np.nan,
+                    "knn_train_time_s": np.nan,
+                    "knn_infer_time_s": np.nan,
+                },
+                {
+                    "model": "resnet18",
+                    "resolution": 224,
+                    "total_params": RESNET_EXPECTED_PARAMS,
+                    "trainable_params": RESNET_EXPECTED_PARAMS,
+                    "flops_per_image": 50,
+                    "throughput_img_per_s": 660.0,
+                    "feature_extract_time_s": np.nan,
+                    "lp_train_time_s": np.nan,
+                    "lp_infer_time_s": np.nan,
+                    "knn_train_time_s": np.nan,
+                    "knn_infer_time_s": np.nan,
+                },
+            ],
+            columns=COMPLEXITY_COLUMNS,
+        ).to_csv(f4_comp, index=False)
+
+        # Önceden mevcut ResNet satırı + 1 tam LP koşusu + 1 yarım LP koşusu (lp_convergence 5 satırda kalmış!)
+        rid_rn = make_run_id("resnet18", 224, "random", "all", "finetune", 0)
+        rid_lp0 = make_run_id("dinov3_sat", 224, "random", "all", "lp", 0)
+        rid_lp1 = make_run_id("dinov3_sat", 224, "random", "all", "lp", 1)
+        rid_knn0 = make_run_id("dinov3_sat", 224, "random", "all", "knn", 0)
+        rid_geo_knn0 = make_run_id("dinov3_sat", 224, "geo", "all", "knn", 0)
+
+        f4_mini_specs = [
+            {"run_id": rid_lp0, "experiment": "E1", "model": "dinov3_sat", "resolution": 224, "split": "random", "shots": "all", "classifier": "lp", "seed": 0, "feature_dim": 2048},
+            {"run_id": rid_lp1, "experiment": "E1", "model": "dinov3_sat", "resolution": 224, "split": "random", "shots": "all", "classifier": "lp", "seed": 1, "feature_dim": 2048},
+            {"run_id": rid_knn0, "experiment": "E1", "model": "dinov3_sat", "resolution": 224, "split": "random", "shots": "all", "classifier": "knn", "seed": 0, "feature_dim": 2048},
+            {"run_id": rid_geo_knn0, "experiment": "E4", "model": "dinov3_sat", "resolution": 224, "split": "geo", "shots": "all", "classifier": "knn", "seed": 0, "feature_dim": 2048},
+        ]
+
+        save_single_prediction_atomic(np.full((4, 10), 0.1, dtype=np.float32), f4_pred / f"{rid_lp0}.npy")
+        save_single_prediction_atomic(np.full((4, 10), 0.1, dtype=np.float32), f4_pred / f"{rid_lp1}.npy")
+        pd.DataFrame(
+            [
+                {"run_id": rid_rn, "experiment": "E1", "split": "random", "model": "resnet18", "resolution": 224, "shots": "all", "classifier": "finetune", "seed": 0, "hparam_name": "best_epoch", "hparam_value": 7, "n_train": 10, "feature_dim": 512, "val_acc": 0.9, "test_acc": 0.9, "test_macro_f1": 0.9, "train_time_s": 10.0, "infer_time_s": 0.5, "converged": np.nan},
+                {"run_id": rid_lp0, "experiment": "E1", "split": "random", "model": "dinov3_sat", "resolution": 224, "shots": "all", "classifier": "lp", "seed": 0, "hparam_name": "lambda", "hparam_value": 1e-2, "n_train": 10, "feature_dim": 2048, "val_acc": 0.95, "test_acc": 0.95, "test_macro_f1": 0.95, "train_time_s": 1.1, "infer_time_s": 0.02, "converged": True},
+                {"run_id": rid_lp1, "experiment": "E1", "split": "random", "model": "dinov3_sat", "resolution": 224, "shots": "all", "classifier": "lp", "seed": 1, "hparam_name": "lambda", "hparam_value": 1e-2, "n_train": 10, "feature_dim": 2048, "val_acc": 0.91, "test_acc": 0.91, "test_macro_f1": 0.91, "train_time_s": 1.1, "infer_time_s": 0.02, "converged": True},
+            ],
+            columns=RUNS_COLUMNS,
+        ).to_csv(f4_runs, index=False)
+
+        # rid_lp0 için tam 7 satır, rid_lp1 için eksik 5 satır -> rid_lp1 tutarsız sayılıp yeniden çalışmalı!
+        conv_test_satirlar = [
+            {"run_id": rid_lp0, "lambda": lam, "val_acc": 0.9, "n_iter": 10, "func_evals": 12, "final_loss": 0.2, "converged": True, "selected": (i == 0)}
+            for i, lam in enumerate(LP_LAMBDA_GRID)
+        ] + [
+            {"run_id": rid_lp1, "lambda": lam, "val_acc": 0.9, "n_iter": 10, "func_evals": 12, "final_loss": 0.2, "converged": True, "selected": (i == 0)}
+            for i, lam in enumerate(LP_LAMBDA_GRID[:5])
+        ]
+        pd.DataFrame(conv_test_satirlar, columns=LP_CONVERGENCE_COLUMNS).to_csv(f4_conv, index=False)
+
+        f4_idx_df = pd.DataFrame({"index": np.arange(70), "label": np.arange(70) % 10})
+        f4_r_test = np.array([66, 67, 68, 69], dtype=np.int64)  # N_random_test = 4
+        f4_r_splits = {
+            0: {"train": np.arange(0, 60, dtype=np.int64), "val": np.arange(60, 66, dtype=np.int64)},
+            1: {"train": np.arange(0, 60, dtype=np.int64), "val": np.arange(60, 66, dtype=np.int64)},
+        }
+        f4_g_test = {"test": np.array([65, 66, 67, 68, 69], dtype=np.int64), "excluded": np.array([], dtype=np.int64)}  # N_geo_test = 5
+        f4_g_splits = {0: {"train": np.arange(0, 60, dtype=np.int64), "val": np.arange(60, 65, dtype=np.int64)}}
+
+        lp_cagri_idleri: list[str] = []
+        gercek_lp_ara = run_linear_probe_search
+
+        def _izlenen_lp_ara(run_id: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            lp_cagri_idleri.append(run_id)
+            return gercek_lp_ara(run_id, *args, **kwargs)
+
+        gercek_torch_device = torch.device
+        with (
+            patch.dict(globals(), {"run_linear_probe_search": _izlenen_lp_ara}),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "empty_cache", return_value=None),
+            patch.object(torch.cuda, "synchronize", return_value=None),
+            patch.object(torch, "device", side_effect=lambda d: gercek_torch_device("cpu")),
+            contextlib.redirect_stdout(_io.StringIO()),
+            contextlib.redirect_stderr(_io.StringIO()),
+        ):
+            f4_ok_1, f4_r_df, f4_c_df = run_frozen_experiments_suite(
+                features_dir=f4_feat,
+                index_df=f4_idx_df,
+                random_test_idx=f4_r_test,
+                random_splits=f4_r_splits,
+                geo_test_info=f4_g_test,
+                geo_splits=f4_g_splits,
+                fewshot_random={0: {"1": np.array([0], dtype=np.int64)}, 1: {"1": np.array([0], dtype=np.int64)}},
+                fewshot_geo={0: {"1": np.array([0], dtype=np.int64)}},
+                runs_csv_path=f4_runs,
+                lp_conv_csv_path=f4_conv,
+                pred_dir=f4_pred,
+                complexity_csv_path=f4_comp,
+                experiment_specs=f4_mini_specs,
+                expected_feature_rows=70,
+            )
+            assert f4_ok_1 is True and f4_r_df is not None and f4_c_df is not None
+            assert lp_cagri_idleri == [rid_lp1], f"Tam olan lp0 atlanıp yalnızca yarım lp1 çalışmalıydı: {lp_cagri_idleri}"
+            assert len(f4_r_df) == 5 and rid_rn in set(f4_r_df["run_id"].tolist())
+            assert len(f4_c_df) == 14, f"lp_convergence 2x7=14 satır olmalıydı: {len(f4_c_df)}"
+            assert validate_knn_predictions_file(f4_pred / f"{rid_knn0}.npy", expected_rows=4, num_classes=10)
+            assert validate_knn_predictions_file(f4_pred / f"{rid_geo_knn0}.npy", expected_rows=5, num_classes=10)
+
+            guncel_comp = pd.read_csv(f4_comp)
+            sat224 = guncel_comp[(guncel_comp["model"] == "dinov3_sat") & (guncel_comp["resolution"] == 224)].iloc[0]
+            sat64 = guncel_comp[(guncel_comp["model"] == "dinov3_sat") & (guncel_comp["resolution"] == 64)].iloc[0]
+            rn224 = guncel_comp[(guncel_comp["model"] == "resnet18") & (guncel_comp["resolution"] == 224)].iloc[0]
+            assert pd.notna(sat224["lp_train_time_s"]) and pd.notna(sat224["knn_train_time_s"])
+            assert pd.isna(sat64["lp_train_time_s"]) and pd.isna(rn224["lp_train_time_s"])
+
+            # İkinci çalıştırma: tamamı diskte olduğu için 0 koşu çalışmalıdır
+            lp_cagri_idleri.clear()
+            f4_ok_2, _, _ = run_frozen_experiments_suite(
+                features_dir=f4_feat,
+                index_df=f4_idx_df,
+                random_test_idx=f4_r_test,
+                random_splits=f4_r_splits,
+                geo_test_info=f4_g_test,
+                geo_splits=f4_g_splits,
+                fewshot_random={0: {"1": np.array([0], dtype=np.int64)}, 1: {"1": np.array([0], dtype=np.int64)}},
+                fewshot_geo={0: {"1": np.array([0], dtype=np.int64)}},
+                runs_csv_path=f4_runs,
+                lp_conv_csv_path=f4_conv,
+                pred_dir=f4_pred,
+                complexity_csv_path=f4_comp,
+                experiment_specs=f4_mini_specs,
+                expected_feature_rows=70,
+            )
+            assert f4_ok_2 is True and lp_cagri_idleri == []
+
     print(
-        "BAŞARILI: Tüm sentetik birim testleri (14/14 grup: veri + ön işleme + havuzlama + ResNet-18 + resume) hatasız geçti."
+        "BAŞARILI: Tüm sentetik birim testleri (20/20 grup: veri + ön işleme + ResNet-18 + LP/kNN + resume) hatasız geçti."
     )
 
 
@@ -4440,6 +5849,81 @@ else:
     print(
         "BİLGİ: ResNet-18 25 koşu çıktıları yerel diskte henüz tamamlanmadığı için "
         "gerçek ResNet çıktı testleri atlandı; Kaggle koşusunda otomatik çalışacaktır."
+    )
+
+
+def run_frozen_experiments_real_tests(
+    runs_csv_path: Path,
+    lp_conv_csv_path: Path,
+    pred_dir: Path,
+    complexity_csv_path: Path,
+    n_random_test: int = RANDOM_TEST_SIZE,
+    n_geo_test: int = 4061,
+) -> None:
+    """580 dondurulmuş öznitelik koşusu tamamlandığında tüm çıktı dosyalarının protokol bütünlüğünü doğrular."""
+    gorevler = build_frozen_experiment_specs()
+    runs_map, valid_lp_conv_ids = _load_runs_and_lp_conv_state(runs_csv_path, lp_conv_csv_path)
+
+    for g in gorevler:
+        beklenen_nt = n_random_test if g["split"] == "random" else n_geo_test
+        assert is_frozen_run_complete(
+            spec=g,
+            expected_n_test=beklenen_nt,
+            runs_map=runs_map,
+            valid_lp_conv_ids=valid_lp_conv_ids,
+            pred_dir=pred_dir,
+            num_classes=len(CLASS_NAMES),
+        ), f"Faz 4 koşu çıktısı eksik veya bozuk: {g['run_id']}"
+
+    conv_df = pd.read_csv(lp_conv_csv_path, dtype={"run_id": str})
+    assert len(conv_df) == 290 * len(LP_LAMBDA_GRID), (
+        f"lp_convergence.csv 2030 satır olmalıydı, alınan: {len(conv_df)}"
+    )
+
+    if complexity_csv_path.is_file():
+        comp_df = pd.read_csv(complexity_csv_path)
+        for m_224 in ("dinov3_sat", "dinov3_web", "clip"):
+            alt = comp_df[(comp_df["model"] == m_224) & (comp_df["resolution"] == 224)]
+            assert len(alt) == 1
+            for sutun in ("lp_train_time_s", "lp_infer_time_s", "knn_train_time_s", "knn_infer_time_s"):
+                assert pd.notna(alt.iloc[0][sutun]), f"complexity.csv ({m_224}, 224) {sutun} boş!"
+
+    print("BAŞARILI: Gerçek Faz 4 dondurulmuş öznitelik çıktıları (580/580 koşu + yakınsama + karmaşıklık) doğrulandı.")
+
+
+if RUNS_CSV_PATH.is_file() and LP_CONVERGENCE_CSV_PATH.is_file():
+    _r_map_kontrol, _lp_conv_kontrol = _load_runs_and_lp_conv_state(
+        RUNS_CSV_PATH, LP_CONVERGENCE_CSV_PATH
+    )
+    _geo_nt = int(len(GEO_TEST_INFO["test"])) if GEO_TEST_INFO is not None else 4061
+    if all(
+        is_frozen_run_complete(
+            spec=g,
+            expected_n_test=(RANDOM_TEST_SIZE if g["split"] == "random" else _geo_nt),
+            runs_map=_r_map_kontrol,
+            valid_lp_conv_ids=_lp_conv_kontrol,
+            pred_dir=PREDICTIONS_DIR,
+            num_classes=len(CLASS_NAMES),
+        )
+        for g in build_frozen_experiment_specs()
+    ):
+        run_frozen_experiments_real_tests(
+            runs_csv_path=RUNS_CSV_PATH,
+            lp_conv_csv_path=LP_CONVERGENCE_CSV_PATH,
+            pred_dir=PREDICTIONS_DIR,
+            complexity_csv_path=COMPLEXITY_CSV_PATH,
+            n_random_test=RANDOM_TEST_SIZE,
+            n_geo_test=_geo_nt,
+        )
+    else:
+        print(
+            "BİLGİ: Faz 4 580 koşu çıktıları yerel diskte henüz tamamlanmadığı için "
+            "gerçek Faz 4 çıktı testleri atlandı; Kaggle koşusunda otomatik çalışacaktır."
+        )
+else:
+    print(
+        "BİLGİ: Faz 4 580 koşu çıktıları yerel diskte henüz üretilmediği için "
+        "gerçek Faz 4 çıktı testleri atlandı; Kaggle koşusunda otomatik çalışacaktır."
     )
 
 # %% [markdown]

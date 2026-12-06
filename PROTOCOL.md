@@ -3,7 +3,7 @@
 **Proje:** Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-**Sürüm:** v1.5 (5 Aralık 2026)
+**Sürüm:** v1.6 (6 Aralık 2026)
 
 > Bu belge, kod yazılmadan önce sabitlenen bütün deney kararlarını içerir ve kodun tek doğruluk kaynağıdır. Deneyler başladıktan sonra bir karar değişirse, değişiklik en alttaki **Değişiklik Günlüğü**ne tarihiyle ve gerekçesiyle yazılır. **Test sonuçlarına bakarak karar değiştirmek yasaktır.**
 
@@ -169,15 +169,15 @@ Her görüntüye 0–26999 arası **genel bir indeks** verilir. Sıra: önce eti
 ## 5. Sınıflandırıcılar
 
 ### 5.1 Linear probe (çok sınıflı lojistik regresyon)
-- **Standartlaştırma:** Her koşuda öznitelikler, **yalnızca o koşunun eğitim örneklerinden** hesaplanan ortalama ve standart sapmayla standartlaştırılır (std = 0 olan boyutlarda std = 1 alınır).
+- **Standartlaştırma:** Her koşuda öznitelikler, **yalnızca o koşunun eğitim örneklerinden** hesaplanan ortalama ve standart sapmayla (`ddof = 0`, `StandardScaler` ile uyumlu) standartlaştırılır (`std = 0` olan boyutlarda `std = 1` alınır).
 - **Amaç fonksiyonu:**
   L(W, b) = (1/n) Σᵢ CE(softmax(W·xᵢ + b), yᵢ) + (λ/2)·‖W‖²_F
   (bias düzenlileştirilmez.)
 - **λ arama aralığı:** {10⁻⁶, 10⁻⁵, 10⁻⁴, 10⁻³, 10⁻², 10⁻¹, 1}.
-- **Optimizasyon:** PyTorch, GPU, tam-batch `torch.optim.LBFGS` (`line_search_fn="strong_wolfe"`, `max_iter=1000`, `tolerance_grad=1e-6`, `tolerance_change=1e-9`), W ve b sıfırdan başlatılır (deterministik).
+- **Optimizasyon:** PyTorch, GPU, tam-batch `torch.optim.LBFGS` (`line_search_fn="strong_wolfe"`, `max_iter=1000`, `max_eval` belirtilmez — PyTorch varsayılanı `1250`, `tolerance_grad=1e-6`, `tolerance_change=1e-9`). **Her λ adayı için W ve b bağımsız olarak sıfırdan başlatılır** (önceki λ çözümünden devam / warm-start yapılmaz, deterministik).
 - **Seçim:** Doğrulama doğruluğu en yüksek λ. Eşitlikte **büyük λ** (daha güçlü düzenlileştirme) seçilir.
 - Seçilen λ ile model aynı eğitim setinde (zaten eğitilmiş olan) kullanılır ve test setinde **bir kez** ölçülür.
-- Yakınsama bilgisi (iterasyon sayısı, son kayıp) kaydedilir.
+- **Yakınsama ve sayısal kontrol:** Kayıp, ağırlık ya da olasılıklarda `NaN/Inf` oluşursa çalışma derhal durur (§0 kural 2). Optimizer `tolerance_grad` veya `tolerance_change` kriteriyle durduysa (`n_iter < max_iter` ve `func_evals < max_eval`, `optimizer.state` üzerinden okunur) `converged = True`, aksi halde `converged = False` (uyarı basılır, çalışma devam eder; sonda yakınsamayan `(koşu, λ)` sayısı özetlenir). Her koşudaki 7 λ adayının tamamı için `results/lp_convergence.csv` (`run_id, lambda, val_acc, n_iter, func_evals, final_loss, converged, selected`) kaydedilir; `runs.csv` içindeki `converged` sütunu seçilen λ'nın değerini taşır.
 - **Doğrulama testi:** Küçük bir alt kümede (ör. 2.000 örnek, λ = 10⁻³) PyTorch uygulamasının test doğruluğu, eşdeğer scikit-learn `LogisticRegression` (`C = 1/(λ·n)`, lbfgs) ile karşılaştırılır; fark ≤ 1 puan olmalıdır.
 
 ### 5.2 kNN
@@ -283,7 +283,7 @@ Her model ve çözünürlük için `results/complexity.csv`'ye, şu sütunlarla:
 - **`flops_per_image`:** `torch.utils.flop_counter.FlopCounterMode` ile, tek görüntülük ileri geçiş (öznitelik havuzlama dahil).
 - **`throughput_img_per_s`:** **Yalnızca GPU ileri geçişi + havuzlama** (ön işlenmiş tensör üzerinde; CPU'daki yeniden boyutlandırma hariç). Kanonik sıradaki ilk 64 × 60 görüntü önceden ön işlenir; 10 batch ısıtma, ardından 50 batch, her ölçüm `torch.cuda.synchronize()` ile; asıl çıkarımdan **önce**, ayrı bir döngüde.
 - **`feature_extract_time_s`:** 27.000 görüntünün **uçtan uca** çıkarım süresi (ön işleme dahil).
-- LP ve kNN süreleri (E1, seed 0) Faz 4'te doldurulur; o zamana kadar boş (NaN) kalır.
+- **`lp_train_time_s`, `lp_infer_time_s`, `knn_train_time_s`, `knn_infer_time_s`:** E1 (`random`, `224 px`, `shots="all"`, `seed 0`) koşularından alınarak **yalnızca `224 px` dondurulmuş model satırlarına** (`dinov3_sat`, `dinov3_web`, `clip`) Faz 4'te doldurulur; `64`/`128 px` ve `resnet18` satırlarında boş (`NaN`) kalır. `train_time_s`, hiperparametre aramasının tamamını (LP: standartlaştırma + 7 λ adayının eğitimi ve doğrulama değerlendirmesi; kNN: L2 normalizasyon + aday k'ların doğrulama değerlendirmesi); `infer_time_s` ise seçilen en iyi hiperparametreyle test kümesinde tek çıkarımı ölçer (her ölçümden önce ve sonra `torch.cuda.synchronize`).
 
 **Model kontrol kaydı:** Modeller ilk yüklendiğinde yapılan canlı kontrollerin sonuçları (iki DINOv3 modelinin parametre sayıları ve eşitliği, `num_register_tokens`, processor normalizasyon değerleri ve eşleşme sonucu, tek görüntü determinizm farkı) `results/model_checks.json` dosyasına yazılır. Sonraki çalıştırmalarda öznitelik matrisleri diskte olduğu için modeller yüklenmezse, birim testleri bu dosya üzerinden yapılır.
 
@@ -329,12 +329,13 @@ features/                           # .gitignore'da; Kaggle Dataset olarak sakla
   {dinov3_sat|dinov3_web}_{64|128|224}.npy, clip_224.npy
 results/
   runs.csv
+  lp_convergence.csv                # run_id, lambda, val_acc, n_iter, func_evals, final_loss, converged, selected
   model_checks.json
   summary.csv
   bootstrap.csv
   complexity.csv
   resnet_history.csv
-  predictions/{run_id}.npy          # test olasılıkları (4050 × 10; coğrafi bölmede N_geo_test × 10)
+  predictions/{run_id}.npy          # LP ve ResNet: (N_test, 10) float32 olasılık; kNN: (N_test,) int64 sınıf tahmini (random N_test=4050, geo N_test=4061)
 figures/
   ornek_goruntuler.png
   resnet_ogrenme_egrileri.png
@@ -344,10 +345,11 @@ figures/
 `run_id, experiment, split, model, resolution, shots, classifier, seed, hparam_name, hparam_value, n_train, feature_dim, val_acc, test_acc, test_macro_f1, train_time_s, infer_time_s, converged`
 
 - **`run_id` biçimi:** `{model}_r{resolution}_{split}_k{shots}_{classifier}_s{seed}` (`model ∈ {dinov3_sat, dinov3_web, clip, resnet18}`, `split ∈ {random, geo}`, `shots ∈ {"1", "5", "10", "100", "all"}`, `classifier ∈ {lp, knn, finetune}`).
-- **`experiment`:** Koşuyu ilk üreten deneyi gösterir (ör. ResNet-18'de `shots="all"` → `"E1"`, `shots ∈ {"1", "5", "10", "100"}` → `"E2"`). Paylaşılan koşular yeniden çalıştırılmaz; analizler satırları `experiment` etiketiyle değil koşul sütunlarıyla (`split`, `resolution`, `shots`, `model`, `classifier`) seçer.
-- **ResNet-18 sütun değerleri:** `classifier = "finetune"`; tam veride `hparam_name = "best_epoch"`, `hparam_value ∈ [1, 15]`; few-shot'ta `hparam_name = "best_step"`, `hparam_value ∈ {50, 100, …, 500}`; `feature_dim = 512` (son doğrusal sınıflandırıcının giriş boyutu; LP/kNN için de aynı tanım geçerlidir: DINOv3 `2048`, CLIP `1024`); `converged` = boş (`NaN`, yalnızca L-BFGS için kullanılır).
+- **`experiment`:** Koşuyu ilk üreten deneyi gösterir (`random/224/all` → `"E1"`, `random/224/few-shot` → `"E2"`, `random/64-128` → `"E3"`, `geo` → `"E4"`). Paylaşılan koşular yeniden çalıştırılmaz; analizler satırları `experiment` etiketiyle değil koşul sütunlarıyla (`split`, `resolution`, `shots`, `model`, `classifier`) seçer.
+- **Sütun değerleri:** ResNet-18'de `classifier = "finetune"`, `hparam_name ∈ {"best_epoch", "best_step"}`, `feature_dim = 512`, `converged = NaN`. Dondurulmuş özniteliklerde LP için `classifier = "lp"`, `hparam_name = "lambda"`, `converged ∈ {True, False}`; kNN için `classifier = "knn"`, `hparam_name = "k"`, `converged = NaN`; `feature_dim` DINOv3'te `2048`, CLIP'te `1024`.
+- **Tahmin dosyaları (`predictions/{run_id}.npy`):** ResNet-18 ve LP koşularında `(N_test, 10)` `float32` softmax olasılık matrisi; kNN koşularında eşitlik kırma kuralı uygulanmış `(N_test,)` `int64` sınıf tahmin dizisi (`N_test`: rastgele bölmede `4050`, coğrafi bölmede `4061`).
 - **Metrik ölçeği:** `val_acc`, `test_acc`, `test_macro_f1` değerleri `[0, 1]` aralığında oran olarak saklanır.
-- **Atomik yazma sırası ve devam ettirme (resume):** Her koşu bittiğinde dosyalar geçici dosyaya yazılıp `os.replace` ile atomik olarak şu sırayla taşınır: (1) `predictions/{run_id}.npy`, (2) `resnet_history.csv` (varsa), (3) **en son** `runs.csv` satırı (`runs.csv` satırı koşunun tamamlanma işaretidir). Yeniden çalıştırmada doğrulama koşu bazında yapılır (`runs.csv` satırı + beklenen uzunlukta `history` + geçerli `predictions` dosyası); biri eksikse yalnızca o `run_id`'ye ait kalıntılar temizlenip koşu baştan çalıştırılır, diğer `run_id` kayıtlarına dokunulmaz.
+- **Atomik yazma sırası ve devam ettirme (resume):** Bütün yazımlar geçici dosyadan `os.replace` ile atomik yapılır; `runs.csv` satırı her zaman **en son** yazılır ve koşunun tamamlanma işaretidir. Faz 3'te koşu başına `(1) predictions → (2) resnet_history.csv → (3) runs.csv`; Faz 4'te koşu bitince `predictions/{run_id}.npy`, grup (`model × resolution × split × classifier`) sonunda ise `(1) lp_convergence.csv` (LP için, koşu başına 7 satır) → `(2) en son runs.csv` yazılır. Yeniden çalıştırmada doğrulama koşu bazında yapılır (LP için `lp_convergence.csv`'de 7 satır dahil); eksik veya tutarsız koşular diğer `run_id` kayıtlarına dokunulmadan yeniden çalıştırılır.
 
 ---
 
@@ -389,3 +391,4 @@ Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değ
 | 05.12.2026 | v1.3 | Uygulama planı soruları üzerine netleştirmeler (deney kararı değişmedi): çalışma kökü ve `ALLOW_DOWNLOAD` kuralı; GeoTIFF merkez tanımı; blok sıralaması; coğrafi bölmede ≥150 (test dışı) ve eğitimde ≥100 kuralı, en fazla 50 deneme; indekslerin artan sırada saklanması; JSON/CSV şemaları; görüntü önbelleği ve manifest dosyası | Kodlama ajanının Faz 1 planında sorduğu belirsizlikler |
 | 05.12.2026 | v1.4 | Faz 2 plan soruları üzerine netleştirmeler (deney kararı değişmedi): `complexity.csv` sütun şeması (`total_params` / `trainable_params` ayrımı); çıkarım hızının yalnızca GPU ileri geçişi olarak, asıl çıkarımdan önce ayrı döngüde ölçülmesi; uçtan uca çıkarım süresinin ayrı sütun olması; `results/model_checks.json`; `ciktilar.zip` | Kodlama ajanının Faz 2 planında sorduğu belirsizlikler |
 | 05.12.2026 | v1.5 | Faz 3 plan soruları üzerine netleştirmeler (deney kararı değişmedi): ResNet-18 epoch tarzı batch örnekleme (`drop_last=False`), görüntü başına bağımsız veri artırma, 0. adımda doğrulama olmaması ve eşitlikte erken adım/epoch seçimi, 224 px `uint8` RAM önbelleği ve GPU'da normalizasyon, `CUBLAS_WORKSPACE_CONFIG` konumu; `run_id` biçimi, `runs.csv` sütun kuralları (`experiment`, `hparam`, `feature_dim=512`, `converged=NaN`, oran ölçeği) ve atomik yazma/devam ettirme sırası | Kodlama ajanının Faz 3 planında sorduğu belirsizlikler |
+| 06.12.2026 | v1.6 | Faz 4 plan soruları üzerine netleştirmeler (deney kararı değişmedi): LP standartlaştırmada `ddof=0`, her λ için sıfırdan başlatma, `max_eval` PyTorch varsayılanı, `converged` tanımı ve `lp_convergence.csv`; LP `(N_test, 10)` `float32` ve kNN `(N_test,)` `int64` tahmin biçimleri; E1–E4 `experiment` atama kuralı; `train_time_s`/`infer_time_s` kapsamı ve `complexity.csv` 224 px güncellemesi; grup bazlı atomik yazma sırası | Kodlama ajanının Faz 4 planında sorduğu belirsizlikler |
