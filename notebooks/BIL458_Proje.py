@@ -16,7 +16,7 @@
 #
 # - **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 # - **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-# - **Protokol Sürümü:** `PROTOCOL.md` v1.6
+# - **Protokol Sürümü:** `PROTOCOL.md` v1.7
 #
 # Bu çalışma defteri, deney protokolündeki kararları birebir uygulayacak biçimde tekil ve kendi kendine yeten bir yapıda hazırlanmıştır. Hesaplanan tüm ara ürünler (`splits/`, `cache/`, `features/`, `results/`, `figures/`) diske kaydedilir; kayıtlı dosya mevcutsa yeniden hesaplanmadan doğrudan yüklenir.
 
@@ -104,7 +104,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-from sklearn.metrics import f1_score
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE
+from sklearn.metrics import confusion_matrix, f1_score
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.flop_counter import FlopCounterMode
@@ -279,10 +281,31 @@ LP_CONVERGENCE_CSV_PATH: Path = RESULTS_DIR / "lp_convergence.csv"
 RESNET_HISTORY_CSV_PATH: Path = RESULTS_DIR / "resnet_history.csv"
 PREDICTIONS_DIR: Path = RESULTS_DIR / "predictions"
 RESNET_CURVE_FIG_PATH: Path = FIGURES_DIR / "resnet_ogrenme_egrileri.png"
+
+# Faz 5 değerlendirme, ablasyon ve başarısızlık analizi çıktı dosya yolları (PROTOCOL.md 8, 9, 12 v1.7)
+SUMMARY_CSV_PATH: Path = RESULTS_DIR / "summary.csv"
+PER_CLASS_RECALL_CSV_PATH: Path = RESULTS_DIR / "per_class_recall.csv"
+BOOTSTRAP_CSV_PATH: Path = RESULTS_DIR / "bootstrap.csv"
+HYPOTHESIS_DECISIONS_CSV_PATH: Path = RESULTS_DIR / "hypothesis_decisions.csv"
+SPATIAL_DIST_CSV_PATH: Path = RESULTS_DIR / "spatial_nearest_distance_summary.csv"
+FAILURE_TOP5_CSV_PATH: Path = RESULTS_DIR / "failure_top5_sat.csv"
+FAILURE_COMPARE_CSV_PATH: Path = RESULTS_DIR / "failure_sat_vs_web.csv"
+
+FEWSHOT_FIG_PATH: Path = FIGURES_DIR / "fewshot_egrisi.png"
+SAT_WEB_DELTA_FIG_PATH: Path = FIGURES_DIR / "sat_web_farki.png"
+CONFUSION_FIG_PATH: Path = FIGURES_DIR / "karisiklik_matrisleri.png"
+TSNE_FIG_PATH: Path = FIGURES_DIR / "tsne_oznitelik_uzayi.png"
+PATCH_PCA_FIG_PATH: Path = FIGURES_DIR / "patch_pca_haritalari.png"
+RESOLUTION_FIG_PATH: Path = FIGURES_DIR / "cozunurluk_ablasyonu.png"
+SPLIT_COMP_FIG_PATH: Path = FIGURES_DIR / "bolme_karsilastirmasi.png"
+SPATIAL_DIST_FIG_PATH: Path = FIGURES_DIR / "mekansal_yakinlik_dagilimi.png"
+FAILURE_TOP5_FIG_PATH: Path = FIGURES_DIR / "basarisizlik_sat_en_yuksek_guvenli_5.png"
+FAILURE_COMPARE_FIG_PATH: Path = FIGURES_DIR / "basarisizlik_sat_web_karsilastirma.png"
+
 OUTPUT_ZIP_PATH: Path = ROOT_DIR / "ciktilar.zip"
 
 # Protokol ve Zenodo kaynak sabitleri
-PROTOCOL_VERSION: str = "v1.6"
+PROTOCOL_VERSION: str = "v1.7"
 ZENODO_RECORD_ID: str = "7711810"
 ZENODO_DOI: str = "10.5281/zenodo.7711810"
 ZENODO_API_URL: str = f"https://zenodo.org/api/records/{ZENODO_RECORD_ID}"
@@ -493,6 +516,163 @@ LP_CONVERGENCE_COLUMNS: list[str] = [
     "final_loss",
     "converged",
     "selected",
+]
+
+# Faz 5 (İstatistik, hipotez testleri, görseller ve başarısızlık analizi) sabitleri (PROTOCOL.md 8, 9, 12 v1.7)
+BOOTSTRAP_B: int = 10_000
+BOOTSTRAP_BLOCK_SIZE: int = 1_000
+TSNE_PERPLEXITY: int = 30
+TSNE_SAMPLES_PER_CLASS: int = 200
+PATCH_PCA_COMPONENTS: int = 3
+PATCH_PCA_GRID_SIZE: int = 14  # 224 / 16
+EARTH_RADIUS_KM: float = 6371.0
+SPATIAL_NEAR_THRESHOLD_KM: float = 1.0
+
+EXPECTED_TOTAL_RUN_COUNT: int = EXPECTED_FROZEN_RUN_COUNT + len(RESNET_SEEDS) * len(RESNET_SHOT_LEVELS)
+EXPECTED_SUMMARY_ROW_COUNT: int = 63
+EXPECTED_BOOTSTRAP_ROW_COUNT: int = 68
+
+# Sabit Türkçe model adları ve renk körü dostu Okabe–Ito görsel paleti / çizgi stilleri (PROTOCOL.md 9 v1.7)
+MODEL_DISPLAY_NAMES: dict[str, str] = {
+    "dinov3_sat": "DINOv3-SAT",
+    "dinov3_web": "DINOv3-Web",
+    "clip": "CLIP ViT-L/14",
+    "resnet18": "ResNet-18 (ince ayar)",
+}
+
+MODEL_COLORS: dict[str, str] = {
+    "dinov3_sat": "#0072B2",  # Okabe-Ito Mavi
+    "dinov3_web": "#D55E00",  # Okabe-Ito Vermilion (Kırmızımsı Turuncu)
+    "clip": "#009E73",        # Okabe-Ito Mavimsi Yeşil
+    "resnet18": "#CC79A7",    # Okabe-Ito Kırmızımsı Mor
+}
+
+MODEL_LINESTYLES: dict[str, str] = {
+    "dinov3_sat": "-",
+    "dinov3_web": "-",
+    "clip": "-",
+    "resnet18": "--",
+}
+
+MODEL_MARKERS: dict[str, str] = {
+    "dinov3_sat": "o",
+    "dinov3_web": "s",
+    "clip": "^",
+    "resnet18": "D",
+}
+
+SUMMARY_COLUMNS: list[str] = [
+    "split",
+    "resolution",
+    "shots",
+    "model",
+    "classifier",
+    "n_runs",
+    "val_acc_mean",
+    "val_acc_std",
+    "test_acc_mean",
+    "test_acc_std",
+    "test_macro_f1_mean",
+    "test_macro_f1_std",
+]
+
+PER_CLASS_RECALL_COLUMNS: list[str] = [
+    "model",
+    "classifier",
+    "n_seeds",
+    "label",
+    "class_name",
+    "n_test_class",
+    "recall_mean",
+    "recall_std",
+]
+
+BOOTSTRAP_COLUMNS: list[str] = [
+    "comparison_id",
+    "category",
+    "metric",
+    "split",
+    "resolution",
+    "shots",
+    "classifier",
+    "model_a",
+    "model_b",
+    "n_seeds",
+    "n_test_a",
+    "n_test_b",
+    "n_boot",
+    "rng_seed",
+    "observed_diff",
+    "ci_low",
+    "ci_high",
+    "ci_contains_zero",
+    "positive_seeds",
+    "decision",
+]
+
+HYPOTHESIS_DECISIONS_COLUMNS: list[str] = [
+    "hypothesis",
+    "comparison_id",
+    "condition",
+    "metric",
+    "n_seeds",
+    "n_test_a",
+    "n_test_b",
+    "observed_diff",
+    "ci_low",
+    "ci_high",
+    "ci_contains_zero",
+    "positive_seeds",
+    "decision",
+]
+
+SPATIAL_DIST_COLUMNS: list[str] = [
+    "split",
+    "seed",
+    "n_test",
+    "n_trainval",
+    "min_km",
+    "p25_km",
+    "median_km",
+    "p75_km",
+    "mean_km",
+    "max_km",
+    "lt_1km_count",
+    "lt_1km_ratio",
+]
+
+FAILURE_TOP5_COLUMNS: list[str] = [
+    "rank",
+    "index",
+    "filename",
+    "true_label",
+    "true_class",
+    "sat_pred_label",
+    "sat_pred_class",
+    "sat_pred_prob",
+    "sat_true_prob",
+    "web_pred_label",
+    "web_pred_class",
+    "web_pred_prob",
+    "web_correct",
+]
+
+FAILURE_COMPARE_COLUMNS: list[str] = [
+    "group",
+    "group_total_count",
+    "both_correct_count",
+    "both_wrong_count",
+    "rank_in_group",
+    "index",
+    "filename",
+    "true_label",
+    "true_class",
+    "sat_pred_label",
+    "sat_pred_class",
+    "sat_pred_prob",
+    "web_pred_label",
+    "web_pred_class",
+    "web_pred_prob",
 ]
 
 print(f"IS_KAGGLE      : {IS_KAGGLE}")
@@ -4538,22 +4718,2534 @@ if FROZEN_EXP_READY and COMPLEXITY_CSV_PATH.is_file():
 
 # %% [markdown]
 # ## 6. Değerlendirme
+#
+# Bu bölümde mevcut `605` koşunun (`25` ResNet-18 + `580` dondurulmuş öznitelik koşusu) sonuçları yeniden eğitim yapılmadan analiz edilir (`PROTOCOL.md` Bölüm 8, 9 ve 12, `v1.7`):
+# - **Koşul bazlı özet ve sınıf bazlı recall:** `experiment` etiketine değil koşul sütunlarına (`split, resolution, shots, model, classifier`) göre `results/summary.csv` ve E1 (`random, 224 px, shots="all"`) için `results/per_class_recall.csv` oluşturulur (`[0, 1]` oran ölçeğinde, `ddof = 1`).
+# - **İki düzeyli eşleştirilmiş bootstrap (`B = 10.000`, `seed = 12345`):** Her karşılaştırma kendi `np.random.default_rng(12345)` akışıyla ve `1000`'lik blok çekim sırasıyla (`S* → T*`, `H₃`'te `S* → T*_random → T*_geo`) vektörel olarak hesaplanır; `results/bootstrap.csv` ve birincil hipotez kararlarını içeren `results/hypothesis_decisions.csv` kaydedilir.
+# - **Değerlendirme görselleri (`%` ölçeğinde, Okabe–Ito sabit model paletiyle):** Few-shot eğrisi (`figures/fewshot_egrisi.png`), `SAT − Web` fark grafiği (`figures/sat_web_farki.png`), E1 normalize karışıklık matrisleri (`figures/karisiklik_matrisleri.png`), `224 px` L2-normalize test öznitelikleri üzerinde t-SNE (`figures/tsne_oznitelik_uzayi.png`) ve 10 sınıf temsilcisi görüntüde DINOv3 Patch-PCA haritaları (`figures/patch_pca_haritalari.png`) üretilir.
+
+# %%
+# 6.1 Özet tablolar, tahmin yükleme ve vektörel iki düzeyli eşleştirilmiş bootstrap tanımları (PROTOCOL.md 8.1-8.3, 12 v1.7)
+
+
+def _atomic_write_csv(df: pd.DataFrame, csv_path: Path) -> None:
+    """Veri çerçevesini geçici dosya üzerinden atomik olarak diske yazar."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    gecici = csv_path.with_name(csv_path.name + ".tmp")
+    df.to_csv(gecici, index=False)
+    os.replace(gecici, csv_path)
+
+
+def _is_valid_png(fig_path: Path) -> bool:
+    """PNG görsel dosyasının diskte mevcut, boş olmayan ve geçerli başlığa sahip olduğunu denetler."""
+    if not fig_path.is_file():
+        return False
+    try:
+        if fig_path.stat().st_size < 1024:
+            return False
+        with Image.open(fig_path) as img:
+            img.verify()
+        return True
+    except Exception:
+        return False
+
+
+def _atomic_save_figure(fig: plt.Figure, fig_path: Path, dpi: int = 150) -> None:
+    """Matplotlib figürünü geçici PNG üzerinden atomik olarak kaydeder, etkileşimli ortamda gösterir ve kapatır."""
+    fig_path.parent.mkdir(parents=True, exist_ok=True)
+    gecici_png = fig_path.with_name(fig_path.stem + "_tmp.png")
+    fig.savefig(gecici_png, dpi=dpi, bbox_inches="tight")
+    os.replace(gecici_png, fig_path)
+    if "agg" not in str(plt.get_backend()).lower():
+        plt.show()
+    plt.close(fig)
+
+
+def check_all_phase5_run_inputs_ready(
+    runs_csv_path: Path,
+    pred_dir: Path,
+    n_random_test: int = RANDOM_TEST_SIZE,
+    n_geo_test: int = 4061,
+) -> tuple[bool, pd.DataFrame | None]:
+    """
+    Faz 3 (25 koşu) ve Faz 4 (580 koşu) olmak üzere toplam 605 koşunun runs.csv ve
+    predictions/*.npy dosyalarının eksiksiz ve geçerli olduğunu kontrol eder.
+    """
+    if not runs_csv_path.is_file() or not pred_dir.is_dir():
+        return False, None
+    runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+    if len(runs_df) != EXPECTED_TOTAL_RUN_COUNT:
+        return False, runs_df
+    if runs_df["run_id"].nunique() != EXPECTED_TOTAL_RUN_COUNT:
+        return False, runs_df
+
+    for satir in runs_df.to_dict(orient="records"):
+        rid = str(satir["run_id"])
+        bolme = str(satir["split"])
+        siniflandirici = str(satir["classifier"])
+        beklenen_n = int(n_random_test if bolme == "random" else n_geo_test)
+        tahmin_yolu = pred_dir / f"{rid}.npy"
+        if siniflandirici in ("lp", "finetune"):
+            if not validate_prediction_probs_file(
+                tahmin_yolu, expected_rows=beklenen_n, num_classes=len(CLASS_NAMES)
+            ):
+                return False, runs_df
+        elif siniflandirici == "knn":
+            if not validate_knn_predictions_file(
+                tahmin_yolu, expected_rows=beklenen_n, num_classes=len(CLASS_NAMES)
+            ):
+                return False, runs_df
+        else:
+            return False, runs_df
+    return True, runs_df
+
+
+def load_run_class_predictions(
+    run_id: str,
+    classifier: str,
+    pred_dir: Path,
+    expected_n_test: int,
+    num_classes: int = 10,
+) -> np.ndarray:
+    """
+    Tek bir koşunun test sınıf tahminlerini (N_test,) int64 olarak yükler:
+    - LP ve ResNet-18 ('finetune'): (N_test, C) float32 olasılık matrisinden argmax(axis=1)
+    - kNN: (N_test,) int64 sınıf tahmin dizisi
+    """
+    pred_path = pred_dir / f"{run_id}.npy"
+    if classifier in ("lp", "finetune"):
+        assert validate_prediction_probs_file(
+            pred_path, expected_rows=expected_n_test, num_classes=num_classes
+        ), f"Geçersiz olasılık tahmin dosyası: {pred_path}"
+        olasiliklar = np.load(pred_path)
+        return np.argmax(olasiliklar, axis=1).astype(np.int64)
+    if classifier == "knn":
+        assert validate_knn_predictions_file(
+            pred_path, expected_rows=expected_n_test, num_classes=num_classes
+        ), f"Geçersiz kNN tahmin dosyası: {pred_path}"
+        return np.load(pred_path).astype(np.int64, copy=True)
+    raise ValueError(f"Bilinmeyen sınıflandırıcı türü: {classifier}")
+
+
+def load_condition_seed_predictions(
+    model: str,
+    resolution: int,
+    split: str,
+    shots: str,
+    classifier: str,
+    seeds: Sequence[int],
+    pred_dir: Path,
+    expected_n_test: int,
+    num_classes: int = 10,
+) -> np.ndarray:
+    """Verilen koşul için seed sırasıyla (len(seeds), N_test) int64 sınıf tahmin matrisini döndürür."""
+    satirlar: list[np.ndarray] = []
+    for s in seeds:
+        rid = make_run_id(
+            model=model,
+            resolution=int(resolution),
+            split=split,
+            shots=str(shots),
+            classifier=classifier,
+            seed=int(s),
+        )
+        satirlar.append(
+            load_run_class_predictions(
+                run_id=rid,
+                classifier=classifier,
+                pred_dir=pred_dir,
+                expected_n_test=expected_n_test,
+                num_classes=num_classes,
+            )
+        )
+    return np.stack(satirlar, axis=0)
+
+
+def build_condition_summary_table(runs_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    runs.csv tablosunu experiment etiketine bakmaksızın (split, resolution, shots, model, classifier)
+    koşul sütunlarına göre gruplar ve örneklem standart sapmasıyla (ddof=1) summary.csv üretir (PROTOCOL.md 8.1, 12).
+    """
+    calisma_df = runs_df.copy()
+    calisma_df["shots"] = calisma_df["shots"].astype(str)
+    calisma_df["resolution"] = calisma_df["resolution"].astype(int)
+
+    def _orneklem_std(seri: pd.Series) -> float:
+        degerler = seri.to_numpy(dtype=np.float64)
+        return float(np.std(degerler, ddof=1)) if len(degerler) > 1 else 0.0
+
+    ozet = calisma_df.groupby(
+        ["split", "resolution", "shots", "model", "classifier"],
+        as_index=False,
+    ).agg(
+        n_runs=("seed", "count"),
+        val_acc_mean=("val_acc", "mean"),
+        val_acc_std=("val_acc", _orneklem_std),
+        test_acc_mean=("test_acc", "mean"),
+        test_acc_std=("test_acc", _orneklem_std),
+        test_macro_f1_mean=("test_macro_f1", "mean"),
+        test_macro_f1_std=("test_macro_f1", _orneklem_std),
+    )
+
+    bolme_sira = {"random": 0, "geo": 1}
+    shots_sira = {"1": 0, "5": 1, "10": 2, "100": 3, "all": 4}
+    model_sira = {"dinov3_sat": 0, "dinov3_web": 1, "clip": 2, "resnet18": 3}
+    sinif_sira = {"lp": 0, "knn": 1, "finetune": 2}
+
+    ozet["_b_o"] = ozet["split"].map(bolme_sira).fillna(99)
+    ozet["_s_o"] = ozet["shots"].map(shots_sira).fillna(99)
+    ozet["_m_o"] = ozet["model"].map(model_sira).fillna(99)
+    ozet["_c_o"] = ozet["classifier"].map(sinif_sira).fillna(99)
+
+    ozet = (
+        ozet.sort_values(
+            ["_b_o", "resolution", "_s_o", "_m_o", "_c_o"],
+            kind="mergesort",
+        )
+        .drop(columns=["_b_o", "_s_o", "_m_o", "_c_o"])
+        .reset_index(drop=True)
+    )
+    return ozet[SUMMARY_COLUMNS]
+
+
+def build_e1_per_class_recall_table(
+    index_df: pd.DataFrame,
+    random_test_idx: np.ndarray,
+    pred_dir: Path,
+    class_names: Sequence[str] = CLASS_NAMES,
+) -> pd.DataFrame:
+    """
+    E1 (split='random', resolution=224, shots='all') koşulunda SAT, Web, CLIP (LP, 10 seed)
+    ve ResNet-18 (finetune, 5 seed) için sınıf bazında recall ortalama ± std (ddof=1) hesaplar.
+    """
+    all_labels = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+    test_idx = np.asarray(random_test_idx, dtype=np.int64)
+    y_test = all_labels[test_idx]
+    n_test = len(y_test)
+    num_classes = len(class_names)
+
+    model_listesi: list[tuple[str, str, Sequence[int]]] = [
+        ("dinov3_sat", "lp", FROZEN_SEEDS),
+        ("dinov3_web", "lp", FROZEN_SEEDS),
+        ("clip", "lp", FROZEN_SEEDS),
+        ("resnet18", "finetune", RESNET_SEEDS),
+    ]
+
+    satirlar: list[dict[str, Any]] = []
+    for m_adi, sinif_adi, tohumlar in model_listesi:
+        tahminler = load_condition_seed_predictions(
+            model=m_adi,
+            resolution=224,
+            split="random",
+            shots="all",
+            classifier=sinif_adi,
+            seeds=tohumlar,
+            pred_dir=pred_dir,
+            expected_n_test=n_test,
+            num_classes=num_classes,
+        )
+        for etiket_no, sinif_ismi in enumerate(class_names):
+            maske = y_test == etiket_no
+            n_sinif = int(maske.sum())
+            assert n_sinif > 0, f"Test kümesinde sınıf {sinif_ismi} örneği yok!"
+            seed_recall = (tahminler[:, maske] == etiket_no).mean(axis=1).astype(np.float64)
+            satirlar.append(
+                {
+                    "model": m_adi,
+                    "classifier": sinif_adi,
+                    "n_seeds": int(len(tohumlar)),
+                    "label": int(etiket_no),
+                    "class_name": str(sinif_ismi),
+                    "n_test_class": n_sinif,
+                    "recall_mean": float(np.mean(seed_recall)),
+                    "recall_std": float(np.std(seed_recall, ddof=1)) if len(seed_recall) > 1 else 0.0,
+                }
+            )
+    return pd.DataFrame(satirlar, columns=PER_CLASS_RECALL_COLUMNS)
+
+
+def _iter_bootstrap_index_blocks(
+    n_seeds: int,
+    n_test_a: int,
+    n_test_b: int,
+    independent_tests: bool,
+    n_boot: int = BOOTSTRAP_B,
+    rng_seed: int = BOOTSTRAP_SEED,
+    block_size: int = BOOTSTRAP_BLOCK_SIZE,
+):
+    """
+    PROTOCOL.md Bölüm 8.2 (v1.7) blok bazlı çekim sırası:
+    Her karşılaştırma kendi np.random.default_rng(rng_seed) akışıyla başlar; B tekrar block_size'lık
+    bloklar halinde işlenir ve her blokta sırasıyla S*, T*_a (ve H3'te bağımsız T*_b) çekilir.
+    """
+    assert n_seeds > 0 and n_test_a > 0 and n_test_b > 0 and n_boot > 0 and block_size > 0
+    rng = np.random.default_rng(int(rng_seed))
+    for b_bas in range(0, int(n_boot), int(block_size)):
+        blok_b = min(int(block_size), int(n_boot) - b_bas)
+        s_idx = rng.integers(0, int(n_seeds), size=(blok_b, int(n_seeds)))
+        t_idx_a = rng.integers(0, int(n_test_a), size=(blok_b, int(n_test_a)))
+        t_idx_b = (
+            rng.integers(0, int(n_test_b), size=(blok_b, int(n_test_b)))
+            if independent_tests
+            else None
+        )
+        yield b_bas, blok_b, s_idx, t_idx_a, t_idx_b
+
+
+def _rows_to_bincount_matrix(idx_2d: np.ndarray, domain_size: int) -> np.ndarray:
+    """(blok_B, K) tamsayı indeks dizisini kopyasız 2B bincount ile (blok_B, domain_size) float64 ağırlık matrisine dönüştürür."""
+    blok_b = int(idx_2d.shape[0])
+    kaydirma = np.arange(blok_b, dtype=np.int64)[:, None] * int(domain_size)
+    duz_sayim = np.bincount(
+        (idx_2d.astype(np.int64, copy=False) + kaydirma).ravel(),
+        minlength=blok_b * int(domain_size),
+    )
+    return duz_sayim.reshape(blok_b, int(domain_size)).astype(np.float64)
+
+
+def _build_f1_indicator_matrices(
+    preds: np.ndarray,
+    y_true: np.ndarray,
+    num_classes: int = 10,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Macro-F1 vektörel hesabı için:
+    - i_true: (C, N) float64, gerçek sınıf göstergesi
+    - i_pred: (S*C, N) float64, tahmin sınıf göstergesi
+    - i_tp  : (S*C, N) float64, doğru pozitif (pred == c ve true == c) göstergesi
+    """
+    s_sayisi, n_test = preds.shape
+    siniflar = np.arange(num_classes, dtype=np.int64)
+    true_3d = y_true[None, None, :] == siniflar[None, :, None]      # (1, C, N)
+    pred_3d = preds[:, None, :] == siniflar[None, :, None]          # (S, C, N)
+    tp_3d = pred_3d & true_3d                                       # (S, C, N)
+
+    i_true = true_3d[0].astype(np.float64)
+    i_pred = pred_3d.reshape(s_sayisi * num_classes, n_test).astype(np.float64)
+    i_tp = tp_3d.reshape(s_sayisi * num_classes, n_test).astype(np.float64)
+    return i_true, i_pred, i_tp
+
+
+def _vectorized_macro_f1_block(
+    i_pred: np.ndarray,
+    i_tp: np.ndarray,
+    true_counts: np.ndarray,
+    w_t: np.ndarray,
+    n_seeds: int,
+    num_classes: int,
+) -> np.ndarray:
+    """
+    Ağırlık matrisi w_t (blok_B, N) üzerinden tüm seed ve tekrarlar için (S, blok_B) Macro-F1 döndürür.
+    Aktif sınıflar (Pred + True > 0) üzerinden ortalama alarak sklearn f1_score(average='macro') ile birebir eşleşir.
+    """
+    blok_b = int(w_t.shape[0])
+    w_t_T = w_t.T  # (N, blok_B)
+    pred_counts = (i_pred @ w_t_T).reshape(n_seeds, num_classes, blok_b)
+    tp_counts = (i_tp @ w_t_T).reshape(n_seeds, num_classes, blok_b)
+    payda = pred_counts + true_counts[None, :, :]
+    aktif = payda > 0.0
+    guvenli_payda = np.where(aktif, payda, 1.0)
+    f1_scb = np.where(aktif, (2.0 * tp_counts) / guvenli_payda, 0.0)
+    aktif_sinif_sayisi = np.maximum(aktif.sum(axis=1), 1)
+    return f1_scb.sum(axis=1) / aktif_sinif_sayisi
+
+
+def _compute_per_seed_metric(
+    preds: np.ndarray,
+    y_true: np.ndarray,
+    metric: str,
+) -> np.ndarray:
+    """Orijinal test kümesi üzerinde her seed için metrik dizisini (S,) float64 olarak hesaplar."""
+    if metric == "test_acc":
+        return (preds == y_true[None, :]).mean(axis=1).astype(np.float64)
+    if metric == "test_macro_f1":
+        return np.array(
+            [float(f1_score(y_true, preds[s], average="macro")) for s in range(preds.shape[0])],
+            dtype=np.float64,
+        )
+    raise ValueError(f"Desteklenmeyen metrik: {metric}")
+
+
+def _classify_hypothesis_decision(
+    ci_low: float,
+    ci_high: float,
+    is_hypothesis: bool,
+) -> str:
+    """
+    Hipotez satırlarında %95 GA'ya göre tarafsız karar etiketini döndürür; keşifsel satırlarda boş metin ('') döner.
+    H1, H2 ve H3 protokolde istatistik > 0 yönünde tanımlanmıştır (PROTOCOL.md 2, 8.3).
+    """
+    if not is_hypothesis:
+        return ""
+    if float(ci_low) > 0.0:
+        return "destekleniyor"
+    if float(ci_high) < 0.0:
+        return "ters yönde anlamlı"
+    return "desteklenmiyor"
+
+
+def paired_two_level_bootstrap_vectorized(
+    mode: str,
+    metric: str,
+    preds_a: np.ndarray,
+    y_true_a: np.ndarray,
+    preds_b: np.ndarray,
+    y_true_b: np.ndarray | None = None,
+    preds_a_ref: np.ndarray | None = None,
+    preds_b_ref: np.ndarray | None = None,
+    num_classes: int = 10,
+    n_boot: int = BOOTSTRAP_B,
+    rng_seed: int = BOOTSTRAP_SEED,
+    block_size: int = BOOTSTRAP_BLOCK_SIZE,
+    return_distribution: bool = False,
+) -> dict[str, Any]:
+    """
+    İki düzeyli eşleştirilmiş bootstrap'ın bincount + BLAS matris çarpımı tabanlı vektörel uygulaması (PROTOCOL.md 8.2 v1.7).
+    Desteklenen modlar:
+      - 'pair_same_test'         : metrik_A(s, T*) - metrik_B(s, T*) (ortak test kümesi)
+      - 'diff_of_diffs_same_test': [metrik_A - metrik_B](s, T*) - [metrik_A_ref - metrik_B_ref](s, T*) (H2)
+      - 'pair_independent_tests' : metrik_A(s, T*_a) - metrik_B(s, T*_b) (H3, ortak S*, bağımsız T*)
+    """
+    pa = np.asarray(preds_a, dtype=np.int64)
+    pb = np.asarray(preds_b, dtype=np.int64)
+    ya = np.asarray(y_true_a, dtype=np.int64)
+    assert pa.ndim == 2 and pb.ndim == 2 and ya.ndim == 1
+    n_seeds, n_test_a = pa.shape
+    assert pb.shape[0] == n_seeds and len(ya) == n_test_a
+
+    bagimsiz_test = mode == "pair_independent_tests"
+    if bagimsiz_test:
+        assert y_true_b is not None, "pair_independent_tests modunda y_true_b zorunludur."
+        yb = np.asarray(y_true_b, dtype=np.int64)
+        n_test_b = int(pb.shape[1])
+        assert len(yb) == n_test_b
+    else:
+        yb = ya
+        n_test_b = n_test_a
+        assert pb.shape[1] == n_test_a
+
+    if mode == "diff_of_diffs_same_test":
+        assert preds_a_ref is not None and preds_b_ref is not None
+        pa_ref = np.asarray(preds_a_ref, dtype=np.int64)
+        pb_ref = np.asarray(preds_b_ref, dtype=np.int64)
+        assert pa_ref.shape == (n_seeds, n_test_a) and pb_ref.shape == (n_seeds, n_test_a)
+    else:
+        pa_ref = None
+        pb_ref = None
+
+    # Gözlenen seed bazlı farklar (orijinal tam test kümeleri üzerinde)
+    if mode == "pair_same_test":
+        seed_farklari = _compute_per_seed_metric(pa, ya, metric) - _compute_per_seed_metric(pb, ya, metric)
+    elif mode == "diff_of_diffs_same_test":
+        assert pa_ref is not None and pb_ref is not None
+        fark_1 = _compute_per_seed_metric(pa, ya, metric) - _compute_per_seed_metric(pb, ya, metric)
+        fark_ref = _compute_per_seed_metric(pa_ref, ya, metric) - _compute_per_seed_metric(pb_ref, ya, metric)
+        seed_farklari = fark_1 - fark_ref
+    elif mode == "pair_independent_tests":
+        seed_farklari = _compute_per_seed_metric(pa, ya, metric) - _compute_per_seed_metric(pb, yb, metric)
+    else:
+        raise ValueError(f"Geçersiz bootstrap modu: {mode}")
+
+    gozlenen_fark = float(np.mean(seed_farklari))
+    pozitif_seed = int(np.sum(seed_farklari > 0.0))
+
+    # Ön hesaplanmış gösterge matrisleri
+    if metric == "test_acc":
+        dogru_a = (pa == ya[None, :]).astype(np.float64)
+        dogru_b = (pb == yb[None, :]).astype(np.float64)
+        if mode == "pair_same_test":
+            fark_gosterge = dogru_a - dogru_b
+        elif mode == "diff_of_diffs_same_test":
+            assert pa_ref is not None and pb_ref is not None
+            dogru_a_ref = (pa_ref == ya[None, :]).astype(np.float64)
+            dogru_b_ref = (pb_ref == ya[None, :]).astype(np.float64)
+            fark_gosterge = (dogru_a - dogru_b) - (dogru_a_ref - dogru_b_ref)
+        else:
+            fark_gosterge = None
+    elif metric == "test_macro_f1":
+        it_a, ip_a, itp_a = _build_f1_indicator_matrices(pa, ya, num_classes=num_classes)
+        it_b, ip_b, itp_b = _build_f1_indicator_matrices(pb, yb, num_classes=num_classes)
+        if mode == "diff_of_diffs_same_test":
+            assert pa_ref is not None and pb_ref is not None
+            _, ip_aref, itp_aref = _build_f1_indicator_matrices(pa_ref, ya, num_classes=num_classes)
+            _, ip_bref, itp_bref = _build_f1_indicator_matrices(pb_ref, ya, num_classes=num_classes)
+    else:
+        raise ValueError(f"Desteklenmeyen metrik: {metric}")
+
+    boot_dagilimi = np.empty(int(n_boot), dtype=np.float64)
+
+    for b_bas, blok_b, s_idx, t_idx_a, t_idx_b in _iter_bootstrap_index_blocks(
+        n_seeds=n_seeds,
+        n_test_a=n_test_a,
+        n_test_b=n_test_b,
+        independent_tests=bagimsiz_test,
+        n_boot=n_boot,
+        rng_seed=rng_seed,
+        block_size=block_size,
+    ):
+        w_s = _rows_to_bincount_matrix(s_idx, n_seeds)
+        w_t_a = _rows_to_bincount_matrix(t_idx_a, n_test_a)
+
+        if metric == "test_acc":
+            if not bagimsiz_test:
+                assert fark_gosterge is not None
+                blok_seed_fark = (fark_gosterge @ w_t_a.T) / float(n_test_a)  # (S, blok_b)
+            else:
+                assert t_idx_b is not None
+                w_t_b = _rows_to_bincount_matrix(t_idx_b, n_test_b)
+                acc_a = (dogru_a @ w_t_a.T) / float(n_test_a)
+                acc_b = (dogru_b @ w_t_b.T) / float(n_test_b)
+                blok_seed_fark = acc_a - acc_b
+        else:
+            true_cnt_a = it_a @ w_t_a.T  # (C, blok_b)
+            f1_a = _vectorized_macro_f1_block(ip_a, itp_a, true_cnt_a, w_t_a, n_seeds, num_classes)
+            if mode == "pair_same_test":
+                f1_b = _vectorized_macro_f1_block(ip_b, itp_b, true_cnt_a, w_t_a, n_seeds, num_classes)
+                blok_seed_fark = f1_a - f1_b
+            elif mode == "diff_of_diffs_same_test":
+                f1_b = _vectorized_macro_f1_block(ip_b, itp_b, true_cnt_a, w_t_a, n_seeds, num_classes)
+                f1_aref = _vectorized_macro_f1_block(ip_aref, itp_aref, true_cnt_a, w_t_a, n_seeds, num_classes)
+                f1_bref = _vectorized_macro_f1_block(ip_bref, itp_bref, true_cnt_a, w_t_a, n_seeds, num_classes)
+                blok_seed_fark = (f1_a - f1_b) - (f1_aref - f1_bref)
+            else:
+                assert t_idx_b is not None
+                w_t_b = _rows_to_bincount_matrix(t_idx_b, n_test_b)
+                true_cnt_b = it_b @ w_t_b.T
+                f1_b = _vectorized_macro_f1_block(ip_b, itp_b, true_cnt_b, w_t_b, n_seeds, num_classes)
+                blok_seed_fark = f1_a - f1_b
+
+        boot_dagilimi[b_bas : b_bas + blok_b] = (w_s * blok_seed_fark.T).sum(axis=1) / float(n_seeds)
+
+    ci_low, ci_high = np.percentile(boot_dagilimi, [2.5, 97.5])
+    sonuc: dict[str, Any] = {
+        "observed_diff": gozlenen_fark,
+        "ci_low": float(ci_low),
+        "ci_high": float(ci_high),
+        "ci_contains_zero": bool(float(ci_low) <= 0.0 <= float(ci_high)),
+        "positive_seeds": pozitif_seed,
+        "n_seeds": int(n_seeds),
+        "n_test_a": int(n_test_a),
+        "n_test_b": int(n_test_b),
+    }
+    if return_distribution:
+        sonuc["boot_stats"] = boot_dagilimi
+    return sonuc
+
+
+def paired_two_level_bootstrap_naive(
+    mode: str,
+    metric: str,
+    preds_a: np.ndarray,
+    y_true_a: np.ndarray,
+    preds_b: np.ndarray,
+    y_true_b: np.ndarray | None = None,
+    preds_a_ref: np.ndarray | None = None,
+    preds_b_ref: np.ndarray | None = None,
+    n_boot: int = 200,
+    rng_seed: int = BOOTSTRAP_SEED,
+    block_size: int = BOOTSTRAP_BLOCK_SIZE,
+    return_distribution: bool = False,
+) -> dict[str, Any]:
+    """
+    Vektörel bootstrap doğrulama testi için aynı blok çekim kuralıyla üretilen indeksleri
+    b döngüsünde tek tek dizi dilimleyip sklearn f1_score / mean ile hesaplayan referans uygulama.
+    """
+    pa = np.asarray(preds_a, dtype=np.int64)
+    pb = np.asarray(preds_b, dtype=np.int64)
+    ya = np.asarray(y_true_a, dtype=np.int64)
+    n_seeds, n_test_a = pa.shape
+    bagimsiz_test = mode == "pair_independent_tests"
+    yb = np.asarray(y_true_b, dtype=np.int64) if bagimsiz_test and y_true_b is not None else ya
+    n_test_b = int(pb.shape[1])
+
+    pa_ref = np.asarray(preds_a_ref, dtype=np.int64) if preds_a_ref is not None else None
+    pb_ref = np.asarray(preds_b_ref, dtype=np.int64) if preds_b_ref is not None else None
+
+    def _tek_metrik(p_1d: np.ndarray, y_1d: np.ndarray) -> float:
+        if metric == "test_acc":
+            return float(np.mean(p_1d == y_1d))
+        if metric == "test_macro_f1":
+            return float(f1_score(y_1d, p_1d, average="macro"))
+        raise ValueError(f"Desteklenmeyen metrik: {metric}")
+
+    if mode == "pair_same_test":
+        seed_farklari = _compute_per_seed_metric(pa, ya, metric) - _compute_per_seed_metric(pb, ya, metric)
+    elif mode == "diff_of_diffs_same_test":
+        assert pa_ref is not None and pb_ref is not None
+        seed_farklari = (
+            _compute_per_seed_metric(pa, ya, metric)
+            - _compute_per_seed_metric(pb, ya, metric)
+            - (_compute_per_seed_metric(pa_ref, ya, metric) - _compute_per_seed_metric(pb_ref, ya, metric))
+        )
+    else:
+        seed_farklari = _compute_per_seed_metric(pa, ya, metric) - _compute_per_seed_metric(pb, yb, metric)
+
+    boot_dagilimi = np.empty(int(n_boot), dtype=np.float64)
+    for b_bas, blok_b, s_idx, t_idx_a, t_idx_b in _iter_bootstrap_index_blocks(
+        n_seeds=n_seeds,
+        n_test_a=n_test_a,
+        n_test_b=n_test_b,
+        independent_tests=bagimsiz_test,
+        n_boot=n_boot,
+        rng_seed=rng_seed,
+        block_size=block_size,
+    ):
+        for r in range(blok_b):
+            secilen_tohumlar = np.unique(s_idx[r])
+            ta = t_idx_a[r]
+            ya_ornek = ya[ta]
+            if bagimsiz_test:
+                assert t_idx_b is not None
+                tb = t_idx_b[r]
+                yb_ornek = yb[tb]
+
+            tohum_deger: dict[int, float] = {}
+            for s in secilen_tohumlar:
+                s_int = int(s)
+                if mode == "pair_same_test":
+                    tohum_deger[s_int] = _tek_metrik(pa[s_int, ta], ya_ornek) - _tek_metrik(pb[s_int, ta], ya_ornek)
+                elif mode == "diff_of_diffs_same_test":
+                    assert pa_ref is not None and pb_ref is not None
+                    d_k1 = _tek_metrik(pa[s_int, ta], ya_ornek) - _tek_metrik(pb[s_int, ta], ya_ornek)
+                    d_all = _tek_metrik(pa_ref[s_int, ta], ya_ornek) - _tek_metrik(pb_ref[s_int, ta], ya_ornek)
+                    tohum_deger[s_int] = d_k1 - d_all
+                else:
+                    tohum_deger[s_int] = _tek_metrik(pa[s_int, ta], ya_ornek) - _tek_metrik(pb[s_int, tb], yb_ornek)
+
+            boot_dagilimi[b_bas + r] = float(np.mean([tohum_deger[int(s)] for s in s_idx[r]]))
+
+    ci_low, ci_high = np.percentile(boot_dagilimi, [2.5, 97.5])
+    sonuc: dict[str, Any] = {
+        "observed_diff": float(np.mean(seed_farklari)),
+        "ci_low": float(ci_low),
+        "ci_high": float(ci_high),
+        "ci_contains_zero": bool(float(ci_low) <= 0.0 <= float(ci_high)),
+        "positive_seeds": int(np.sum(seed_farklari > 0.0)),
+        "n_seeds": int(n_seeds),
+        "n_test_a": int(n_test_a),
+        "n_test_b": int(n_test_b),
+    }
+    if return_distribution:
+        sonuc["boot_stats"] = boot_dagilimi
+    return sonuc
+
+
+def build_bootstrap_comparison_specs() -> list[dict[str, Any]]:
+    """
+    PROTOCOL.md Bölüm 8.2–8.3 (v1.7) kapsamında onaylanan 68 benzersiz bootstrap
+    karşılaştırma tanımını sabit ve deterministik sırada üretir (ResNet-18 dahil edilmez).
+    """
+    tanimlar: list[dict[str, Any]] = []
+    metrikler = ("test_acc", "test_macro_f1")
+    siniflandiricilar = ("lp", "knn")
+
+    # 1) H1 / E1: random, 224, all, SAT - Web (4 satır)
+    for clf in siniflandiricilar:
+        for met in metrikler:
+            birincil = clf == "lp" and met == "test_acc"
+            tanimlar.append(
+                {
+                    "comparison_id": f"H1_sat_vs_web_r224_random_kall_{clf}_{met}",
+                    "category": "H1_birincil" if birincil else "H1_ikincil",
+                    "is_hypothesis": True,
+                    "hypothesis_label": "H1" if birincil else "",
+                    "mode": "pair_same_test",
+                    "metric": met,
+                    "split": "random",
+                    "resolution": 224,
+                    "shots": "all",
+                    "classifier": clf,
+                    "model_a": "dinov3_sat",
+                    "model_b": "dinov3_web",
+                }
+            )
+
+    # 2) H2: random, 224, [SAT - Web]_{K=1} - [SAT - Web]_{all} (4 satır)
+    for clf in siniflandiricilar:
+        for met in metrikler:
+            birincil = clf == "lp" and met == "test_acc"
+            tanimlar.append(
+                {
+                    "comparison_id": f"H2_delta_k1_minus_kall_r224_random_{clf}_{met}",
+                    "category": "H2_birincil" if birincil else "H2_ikincil",
+                    "is_hypothesis": True,
+                    "hypothesis_label": "H2" if birincil else "",
+                    "mode": "diff_of_diffs_same_test",
+                    "metric": met,
+                    "split": "random",
+                    "resolution": 224,
+                    "shots": "1_vs_all",
+                    "classifier": clf,
+                    "model_a": "dinov3_sat",
+                    "model_b": "dinov3_web",
+                }
+            )
+
+    # 3) E2 K-düzeyi SAT - Web farkları: random, 224, K in {1, 5, 10, 100} (K=all madde 1'de; 16 satır)
+    for k_str in ("1", "5", "10", "100"):
+        for clf in siniflandiricilar:
+            for met in metrikler:
+                tanimlar.append(
+                    {
+                        "comparison_id": f"E2_sat_vs_web_r224_random_k{k_str}_{clf}_{met}",
+                        "category": "kesifsel",
+                        "is_hypothesis": False,
+                        "hypothesis_label": "",
+                        "mode": "pair_same_test",
+                        "metric": met,
+                        "split": "random",
+                        "resolution": 224,
+                        "shots": k_str,
+                        "classifier": clf,
+                        "model_a": "dinov3_sat",
+                        "model_b": "dinov3_web",
+                    }
+                )
+
+    # 4) H3: 224, all, random - geo, SAT / Web / CLIP (12 satır)
+    h3_etiket_haritasi = {
+        "dinov3_sat": "H3-SAT",
+        "dinov3_web": "H3-Web",
+        "clip": "H3-CLIP",
+    }
+    for m_adi in ("dinov3_sat", "dinov3_web", "clip"):
+        for clf in siniflandiricilar:
+            for met in metrikler:
+                birincil = clf == "lp" and met == "test_acc"
+                ikincil_lp = clf == "lp" and met == "test_macro_f1"
+                hipotez_mi = birincil or ikincil_lp
+                tanimlar.append(
+                    {
+                        "comparison_id": f"H3_random_vs_geo_{m_adi}_r224_kall_{clf}_{met}",
+                        "category": (
+                            "H3_birincil"
+                            if birincil
+                            else ("H3_ikincil" if ikincil_lp else "kesifsel")
+                        ),
+                        "is_hypothesis": hipotez_mi,
+                        "hypothesis_label": h3_etiket_haritasi[m_adi] if birincil else "",
+                        "mode": "pair_independent_tests",
+                        "metric": met,
+                        "split": "random_vs_geo",
+                        "resolution": 224,
+                        "shots": "all",
+                        "classifier": clf,
+                        "model_a": m_adi,
+                        "model_b": m_adi,
+                    }
+                )
+
+    # 5) Keşifsel — E3 ek çözünürlükler: random, R in {64, 128}, K in {10, all}, SAT - Web (16 satır)
+    for coz in (64, 128):
+        for k_str in ("10", "all"):
+            for clf in siniflandiricilar:
+                for met in metrikler:
+                    tanimlar.append(
+                        {
+                            "comparison_id": f"E3_sat_vs_web_r{coz}_random_k{k_str}_{clf}_{met}",
+                            "category": "kesifsel",
+                            "is_hypothesis": False,
+                            "hypothesis_label": "",
+                            "mode": "pair_same_test",
+                            "metric": met,
+                            "split": "random",
+                            "resolution": coz,
+                            "shots": k_str,
+                            "classifier": clf,
+                            "model_a": "dinov3_sat",
+                            "model_b": "dinov3_web",
+                        }
+                    )
+
+    # 6) Keşifsel — E4 coğrafi bölmede SAT - Web: geo, 224, K in {10, all} (8 satır)
+    for k_str in ("10", "all"):
+        for clf in siniflandiricilar:
+            for met in metrikler:
+                tanimlar.append(
+                    {
+                        "comparison_id": f"E4_sat_vs_web_r224_geo_k{k_str}_{clf}_{met}",
+                        "category": "kesifsel",
+                        "is_hypothesis": False,
+                        "hypothesis_label": "",
+                        "mode": "pair_same_test",
+                        "metric": met,
+                        "split": "geo",
+                        "resolution": 224,
+                        "shots": k_str,
+                        "classifier": clf,
+                        "model_a": "dinov3_sat",
+                        "model_b": "dinov3_web",
+                    }
+                )
+
+    # 7) Keşifsel — E1 CLIP karşılaştırmaları: random, 224, all, SAT - CLIP ve Web - CLIP (8 satır)
+    for m_ust in ("dinov3_sat", "dinov3_web"):
+        for clf in siniflandiricilar:
+            for met in metrikler:
+                tanimlar.append(
+                    {
+                        "comparison_id": f"E1_{m_ust}_vs_clip_r224_random_kall_{clf}_{met}",
+                        "category": "kesifsel",
+                        "is_hypothesis": False,
+                        "hypothesis_label": "",
+                        "mode": "pair_same_test",
+                        "metric": met,
+                        "split": "random",
+                        "resolution": 224,
+                        "shots": "all",
+                        "classifier": clf,
+                        "model_a": m_ust,
+                        "model_b": "clip",
+                    }
+                )
+
+    assert len(tanimlar) == EXPECTED_BOOTSTRAP_ROW_COUNT, (
+        f"Bootstrap karşılaştırma sayısı {EXPECTED_BOOTSTRAP_ROW_COUNT} olmalıydı, alınan: {len(tanimlar)}"
+    )
+    assert len({t["comparison_id"] for t in tanimlar}) == EXPECTED_BOOTSTRAP_ROW_COUNT
+    return tanimlar
+
+
+def build_hypothesis_decisions_table(bootstrap_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Birincil hipotez testlerinin (H1, H2, H3-SAT, H3-Web, H3-CLIP) karar özet tablosunu oluşturur.
+    """
+    hedef_harita = [
+        ("H1", "H1_sat_vs_web_r224_random_kall_lp_test_acc", "E1: random, 224 px, shots=all, LP (DINOv3-SAT - DINOv3-Web)"),
+        ("H2", "H2_delta_k1_minus_kall_r224_random_lp_test_acc", "E2: random, 224 px, LP ([SAT - Web]_{K=1} - [SAT - Web]_{all})"),
+        ("H3-SAT", "H3_random_vs_geo_dinov3_sat_r224_kall_lp_test_acc", "E4: 224 px, shots=all, LP, DINOv3-SAT (random - geo)"),
+        ("H3-Web", "H3_random_vs_geo_dinov3_web_r224_kall_lp_test_acc", "E4: 224 px, shots=all, LP, DINOv3-Web (random - geo)"),
+        ("H3-CLIP", "H3_random_vs_geo_clip_r224_kall_lp_test_acc", "E4: 224 px, shots=all, LP, CLIP ViT-L/14 (random - geo)"),
+    ]
+    by_id = {str(r["comparison_id"]): r for r in bootstrap_df.to_dict(orient="records")}
+    satirlar: list[dict[str, Any]] = []
+    for hip_kod, cid, kosul_aciklama in hedef_harita:
+        assert cid in by_id, f"bootstrap.csv içinde birincil hipotez satırı eksik: {cid}"
+        kayit = by_id[cid]
+        satirlar.append(
+            {
+                "hypothesis": hip_kod,
+                "comparison_id": cid,
+                "condition": kosul_aciklama,
+                "metric": str(kayit["metric"]),
+                "n_seeds": int(kayit["n_seeds"]),
+                "n_test_a": int(kayit["n_test_a"]),
+                "n_test_b": int(kayit["n_test_b"]),
+                "observed_diff": float(kayit["observed_diff"]),
+                "ci_low": float(kayit["ci_low"]),
+                "ci_high": float(kayit["ci_high"]),
+                "ci_contains_zero": bool(kayit["ci_contains_zero"]),
+                "positive_seeds": int(kayit["positive_seeds"]),
+                "decision": str(kayit["decision"]),
+            }
+        )
+    return pd.DataFrame(satirlar, columns=HYPOTHESIS_DECISIONS_COLUMNS)
+
+
+def run_bootstrap_suite(
+    index_df: pd.DataFrame,
+    random_test_idx: np.ndarray,
+    geo_test_info: Mapping[str, Any],
+    pred_dir: Path,
+    bootstrap_csv_path: Path,
+    decisions_csv_path: Path,
+    n_boot: int = BOOTSTRAP_B,
+    rng_seed: int = BOOTSTRAP_SEED,
+    block_size: int = BOOTSTRAP_BLOCK_SIZE,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    68 bootstrap karşılaştırmasını dosya bazlı devam ettirme (resume) desteğiyle çalıştırır;
+    results/bootstrap.csv ve results/hypothesis_decisions.csv dosyalarını atomik olarak kaydeder.
+    """
+    tanimlar = build_bootstrap_comparison_specs()
+    beklenen_idler = [str(t["comparison_id"]) for t in tanimlar]
+
+    if bootstrap_csv_path.is_file() and decisions_csv_path.is_file():
+        mevcut_boot = pd.read_csv(bootstrap_csv_path, dtype={"shots": str, "decision": str})
+        mevcut_boot["decision"] = mevcut_boot["decision"].fillna("").astype(str)
+        mevcut_karar = pd.read_csv(decisions_csv_path, dtype={"decision": str})
+        mevcut_karar["decision"] = mevcut_karar["decision"].fillna("").astype(str)
+        if (
+            list(mevcut_boot.columns) == BOOTSTRAP_COLUMNS
+            and len(mevcut_boot) == EXPECTED_BOOTSTRAP_ROW_COUNT
+            and mevcut_boot["comparison_id"].tolist() == beklenen_idler
+            and bool(np.isfinite(mevcut_boot[["observed_diff", "ci_low", "ci_high"]].to_numpy()).all())
+            and list(mevcut_karar.columns) == HYPOTHESIS_DECISIONS_COLUMNS
+            and len(mevcut_karar) == 5
+        ):
+            print(f"Bootstrap tabloları diskten yüklendi: {bootstrap_csv_path} ({len(mevcut_boot)} satır)")
+            return mevcut_boot, mevcut_karar
+
+    all_labels = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+    r_test = np.asarray(random_test_idx, dtype=np.int64)
+    g_test = np.asarray(geo_test_info["test"], dtype=np.int64)
+    y_random = all_labels[r_test]
+    y_geo = all_labels[g_test]
+    n_r = len(y_random)
+    n_g = len(y_geo)
+
+    # Tahmin matrislerini aynı koşul için tekrar diskten okumamak üzere bellekte önbellekle
+    tahmin_onbellek: dict[tuple[str, int, str, str, str], np.ndarray] = {}
+
+    def _getir(model: str, coz: int, bolme: str, shots: str, clf: str) -> np.ndarray:
+        anahtar = (model, int(coz), bolme, str(shots), clf)
+        if anahtar not in tahmin_onbellek:
+            tahmin_onbellek[anahtar] = load_condition_seed_predictions(
+                model=model,
+                resolution=int(coz),
+                split=bolme,
+                shots=str(shots),
+                classifier=clf,
+                seeds=FROZEN_SEEDS,
+                pred_dir=pred_dir,
+                expected_n_test=(n_r if bolme == "random" else n_g),
+                num_classes=len(CLASS_NAMES),
+            )
+        return tahmin_onbellek[anahtar]
+
+    t0 = time.perf_counter()
+    satirlar: list[dict[str, Any]] = []
+
+    for tanim in tanimlar:
+        mod = str(tanim["mode"])
+        metrik = str(tanim["metric"])
+        bolme = str(tanim["split"])
+        coz = int(tanim["resolution"])
+        shots_str = str(tanim["shots"])
+        clf = str(tanim["classifier"])
+        ma = str(tanim["model_a"])
+        mb = str(tanim["model_b"])
+
+        if mod == "pair_same_test":
+            pa = _getir(ma, coz, bolme, shots_str, clf)
+            pb = _getir(mb, coz, bolme, shots_str, clf)
+            y_a = y_random if bolme == "random" else y_geo
+            hesap = paired_two_level_bootstrap_vectorized(
+                mode=mod,
+                metric=metrik,
+                preds_a=pa,
+                y_true_a=y_a,
+                preds_b=pb,
+                num_classes=len(CLASS_NAMES),
+                n_boot=n_boot,
+                rng_seed=rng_seed,
+                block_size=block_size,
+            )
+        elif mod == "diff_of_diffs_same_test":
+            pa_k1 = _getir(ma, coz, "random", "1", clf)
+            pb_k1 = _getir(mb, coz, "random", "1", clf)
+            pa_all = _getir(ma, coz, "random", "all", clf)
+            pb_all = _getir(mb, coz, "random", "all", clf)
+            hesap = paired_two_level_bootstrap_vectorized(
+                mode=mod,
+                metric=metrik,
+                preds_a=pa_k1,
+                y_true_a=y_random,
+                preds_b=pb_k1,
+                preds_a_ref=pa_all,
+                preds_b_ref=pb_all,
+                num_classes=len(CLASS_NAMES),
+                n_boot=n_boot,
+                rng_seed=rng_seed,
+                block_size=block_size,
+            )
+        elif mod == "pair_independent_tests":
+            pa_rand = _getir(ma, coz, "random", shots_str, clf)
+            pb_geo = _getir(mb, coz, "geo", shots_str, clf)
+            hesap = paired_two_level_bootstrap_vectorized(
+                mode=mod,
+                metric=metrik,
+                preds_a=pa_rand,
+                y_true_a=y_random,
+                preds_b=pb_geo,
+                y_true_b=y_geo,
+                num_classes=len(CLASS_NAMES),
+                n_boot=n_boot,
+                rng_seed=rng_seed,
+                block_size=block_size,
+            )
+        else:
+            raise ValueError(f"Bilinmeyen mod: {mod}")
+
+        karar = _classify_hypothesis_decision(
+            ci_low=hesap["ci_low"],
+            ci_high=hesap["ci_high"],
+            is_hypothesis=bool(tanim["is_hypothesis"]),
+        )
+        satirlar.append(
+            {
+                "comparison_id": str(tanim["comparison_id"]),
+                "category": str(tanim["category"]),
+                "metric": metrik,
+                "split": bolme,
+                "resolution": coz,
+                "shots": shots_str,
+                "classifier": clf,
+                "model_a": ma,
+                "model_b": mb,
+                "n_seeds": int(hesap["n_seeds"]),
+                "n_test_a": int(hesap["n_test_a"]),
+                "n_test_b": int(hesap["n_test_b"]),
+                "n_boot": int(n_boot),
+                "rng_seed": int(rng_seed),
+                "observed_diff": float(hesap["observed_diff"]),
+                "ci_low": float(hesap["ci_low"]),
+                "ci_high": float(hesap["ci_high"]),
+                "ci_contains_zero": bool(hesap["ci_contains_zero"]),
+                "positive_seeds": int(hesap["positive_seeds"]),
+                "decision": karar,
+            }
+        )
+
+    boot_df = pd.DataFrame(satirlar, columns=BOOTSTRAP_COLUMNS)
+    karar_df = build_hypothesis_decisions_table(boot_df)
+    _atomic_write_csv(boot_df, bootstrap_csv_path)
+    _atomic_write_csv(karar_df, decisions_csv_path)
+    gecen = time.perf_counter() - t0
+    print(
+        f"Bootstrap analizi tamamlandı ({len(boot_df)} karşılaştırma, B={n_boot}, süre={gecen:.2f} sn): "
+        f"{bootstrap_csv_path}"
+    )
+    return boot_df, karar_df
+
+# %%
+# 6.2 Özet tabloların, bootstrap analizinin ve Hipotez Karar Tablosunun çalıştırılması (PROTOCOL.md 8.1-8.3, 12 v1.7)
+
+_GEO_N_TEST_EXPECTED = int(len(GEO_TEST_INFO["test"])) if GEO_TEST_INFO is not None else 4061
+PHASE5_INPUTS_READY, PHASE5_RUNS_DF = check_all_phase5_run_inputs_ready(
+    runs_csv_path=RUNS_CSV_PATH,
+    pred_dir=PREDICTIONS_DIR,
+    n_random_test=RANDOM_TEST_SIZE,
+    n_geo_test=_GEO_N_TEST_EXPECTED,
+)
+
+SUMMARY_DF: pd.DataFrame | None = None
+PER_CLASS_RECALL_DF: pd.DataFrame | None = None
+BOOTSTRAP_DF: pd.DataFrame | None = None
+HYPOTHESIS_DECISIONS_DF: pd.DataFrame | None = None
+
+if not PHASE5_INPUTS_READY:
+    if IS_KAGGLE:
+        raise RuntimeError(
+            "Faz 5 değerlendirme adımı için 605 koşunun tamamı (runs.csv ve predictions/*.npy) mevcut olmalıdır!"
+        )
+    print(
+        "BİLGİ: 605 koşunun tamamı yerel diskte hazır olmadığı için Faz 5 gerçek veri tabloları atlandı; "
+        "sentetik birim testleri çalıştırılacaktır."
+    )
+else:
+    assert PHASE5_RUNS_DF is not None and INDEX_DF is not None and RANDOM_TEST_IDX is not None and GEO_TEST_INFO is not None
+
+    # 1) results/summary.csv (dosya bazlı kontrol)
+    _summary_gecerli = False
+    if SUMMARY_CSV_PATH.is_file():
+        _aday_sum = pd.read_csv(SUMMARY_CSV_PATH, dtype={"shots": str})
+        if (
+            list(_aday_sum.columns) == SUMMARY_COLUMNS
+            and len(_aday_sum) == EXPECTED_SUMMARY_ROW_COUNT
+            and int(_aday_sum["n_runs"].sum()) == EXPECTED_TOTAL_RUN_COUNT
+            and bool(
+                np.isfinite(
+                    _aday_sum[
+                        [
+                            "val_acc_mean",
+                            "val_acc_std",
+                            "test_acc_mean",
+                            "test_acc_std",
+                            "test_macro_f1_mean",
+                            "test_macro_f1_std",
+                        ]
+                    ].to_numpy()
+                ).all()
+            )
+        ):
+            SUMMARY_DF = _aday_sum
+            _summary_gecerli = True
+            print(f"Koşul özet tablosu diskten yüklendi: {SUMMARY_CSV_PATH} ({len(SUMMARY_DF)} koşul)")
+    if not _summary_gecerli:
+        SUMMARY_DF = build_condition_summary_table(PHASE5_RUNS_DF)
+        _atomic_write_csv(SUMMARY_DF, SUMMARY_CSV_PATH)
+        print(f"Koşul özet tablosu üretildi: {SUMMARY_CSV_PATH} ({len(SUMMARY_DF)} koşul)")
+
+    # 2) results/per_class_recall.csv (dosya bazlı kontrol)
+    _recall_gecerli = False
+    if PER_CLASS_RECALL_CSV_PATH.is_file():
+        _aday_rec = pd.read_csv(PER_CLASS_RECALL_CSV_PATH)
+        if (
+            list(_aday_rec.columns) == PER_CLASS_RECALL_COLUMNS
+            and len(_aday_rec) == 4 * len(CLASS_NAMES)
+            and bool(np.isfinite(_aday_rec[["recall_mean", "recall_std"]].to_numpy()).all())
+        ):
+            PER_CLASS_RECALL_DF = _aday_rec
+            _recall_gecerli = True
+            print(f"Sınıf bazlı recall tablosu diskten yüklendi: {PER_CLASS_RECALL_CSV_PATH}")
+    if not _recall_gecerli:
+        PER_CLASS_RECALL_DF = build_e1_per_class_recall_table(
+            index_df=INDEX_DF,
+            random_test_idx=RANDOM_TEST_IDX,
+            pred_dir=PREDICTIONS_DIR,
+            class_names=CLASS_NAMES,
+        )
+        _atomic_write_csv(PER_CLASS_RECALL_DF, PER_CLASS_RECALL_CSV_PATH)
+        print(f"Sınıf bazlı recall tablosu üretildi: {PER_CLASS_RECALL_CSV_PATH}")
+
+    # 3) results/bootstrap.csv ve results/hypothesis_decisions.csv
+    BOOTSTRAP_DF, HYPOTHESIS_DECISIONS_DF = run_bootstrap_suite(
+        index_df=INDEX_DF,
+        random_test_idx=RANDOM_TEST_IDX,
+        geo_test_info=GEO_TEST_INFO,
+        pred_dir=PREDICTIONS_DIR,
+        bootstrap_csv_path=BOOTSTRAP_CSV_PATH,
+        decisions_csv_path=HYPOTHESIS_DECISIONS_CSV_PATH,
+    )
+
+    # E1 ana deney özetinin ve Hipotez Karar Tablosunun konsola yazdırılması
+    _e1_ozet = SUMMARY_DF[
+        (SUMMARY_DF["split"] == "random")
+        & (SUMMARY_DF["resolution"] == 224)
+        & (SUMMARY_DF["shots"] == "all")
+    ].copy()
+    print("\n=== E1 Ana Deney Özeti (Rastgele Bölme, 224 px, Tüm Eğitim Verisi) ===")
+    print(_e1_ozet.to_string(index=False))
+
+    _karar_gorunum = HYPOTHESIS_DECISIONS_DF.copy()
+    _karar_gorunum["fark_yuzde_puan"] = (_karar_gorunum["observed_diff"] * 100.0).round(3)
+    _karar_gorunum["ga95_alt_yp"] = (_karar_gorunum["ci_low"] * 100.0).round(3)
+    _karar_gorunum["ga95_ust_yp"] = (_karar_gorunum["ci_high"] * 100.0).round(3)
+    _karar_gorunum["pozitif_tohum"] = (
+        _karar_gorunum["positive_seeds"].astype(str) + "/" + _karar_gorunum["n_seeds"].astype(str)
+    )
+    print("\n=== Birincil Hipotez Karar Tablosu (B = 10.000 İki Düzeyli Eşleştirilmiş Bootstrap) ===")
+    print(
+        _karar_gorunum[
+            [
+                "hypothesis",
+                "condition",
+                "fark_yuzde_puan",
+                "ga95_alt_yp",
+                "ga95_ust_yp",
+                "ci_contains_zero",
+                "pozitif_tohum",
+                "decision",
+            ]
+        ].to_string(index=False)
+    )
+
+# %%
+# 6.3 Değerlendirme görselleri: Few-shot eğrisi, SAT - Web farkı ve E1 karışıklık matrisleri (PROTOCOL.md 9 v1.7)
+
+_FEWSHOT_NUMERIC_K: list[int] = [1, 5, 10, 100]
+_FEWSHOT_LOG_X: np.ndarray = np.log10(np.array(_FEWSHOT_NUMERIC_K, dtype=np.float64))
+_FEWSHOT_SEP_X: float = 2.33
+_FEWSHOT_ALL_X: float = 2.66
+
+
+def _configure_fewshot_log_and_all_axis(eksen: plt.Axes) -> None:
+    """K in {1, 5, 10, 100} log10 eksenini ve dikey kesikli ayırıcı sağındaki 'Tümü' noktasını yapılandırır."""
+    ana_konumlar = [*_FEWSHOT_LOG_X.tolist(), _FEWSHOT_ALL_X]
+    ana_etiketler = ["1", "5", "10", "100", "Tümü"]
+    eksen.set_xticks(ana_konumlar)
+    eksen.set_xticklabels(ana_etiketler, fontsize=10)
+    ara_k = [2, 3, 4, 6, 7, 8, 9, 20, 30, 40, 50, 60, 70, 80, 90]
+    eksen.set_xticks(np.log10(np.array(ara_k, dtype=np.float64)), minor=True)
+    eksen.axvline(_FEWSHOT_SEP_X, color="#666666", linestyle=":", linewidth=1.3, alpha=0.85)
+    eksen.set_xlim(-0.18, _FEWSHOT_ALL_X + 0.24)
+    eksen.grid(True, which="major", linestyle="--", alpha=0.35)
+
+
+def plot_fewshot_curves(summary_df: pd.DataFrame, fig_path: Path) -> bool:
+    """
+    E2 few-shot eğrisini (1x2 panel: LP ve kNN, % ölçeği, ±1 std bandı, 'Tümü' ayrı nokta ve
+    her iki panelde ResNet-18 kesikli referans çizgisiyle) üretir (PROTOCOL.md 9 v1.7).
+    """
+    if _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    alt_df = summary_df[
+        (summary_df["split"] == "random") & (summary_df["resolution"] == 224)
+    ].copy()
+
+    fig, eksenler = plt.subplots(1, 2, figsize=(13.5, 5.4), sharey=True)
+    paneller = [
+        ("lp", "Linear Probe (LP)"),
+        ("knn", "k-En Yakın Komşu (kNN)"),
+    ]
+    all_kaydirma = {"dinov3_sat": -0.045, "dinov3_web": -0.015, "clip": 0.015, "resnet18": 0.045}
+
+    for panel_idx, (clf_adi, panel_baslik) in enumerate(paneller):
+        eksen = eksenler[panel_idx]
+        cizilecekler = [
+            ("dinov3_sat", clf_adi),
+            ("dinov3_web", clf_adi),
+            ("clip", clf_adi),
+            ("resnet18", "finetune"),
+        ]
+        for m_adi, etkin_clf in cizilecekler:
+            m_df = alt_df[(alt_df["model"] == m_adi) & (alt_df["classifier"] == etkin_clf)]
+            by_shots = {str(r["shots"]): r for r in m_df.to_dict(orient="records")}
+
+            y_ort = np.array([float(by_shots[str(k)]["test_acc_mean"]) * 100.0 for k in _FEWSHOT_NUMERIC_K])
+            y_std = np.array([float(by_shots[str(k)]["test_acc_std"]) * 100.0 for k in _FEWSHOT_NUMERIC_K])
+
+            renk = MODEL_COLORS[m_adi]
+            stil = MODEL_LINESTYLES[m_adi]
+            isaret = MODEL_MARKERS[m_adi]
+            etiket = MODEL_DISPLAY_NAMES[m_adi]
+
+            eksen.plot(
+                _FEWSHOT_LOG_X,
+                y_ort,
+                color=renk,
+                linestyle=stil,
+                marker=isaret,
+                linewidth=2.1,
+                markersize=6.0,
+                label=etiket,
+            )
+            eksen.fill_between(
+                _FEWSHOT_LOG_X,
+                y_ort - y_std,
+                y_ort + y_std,
+                color=renk,
+                alpha=0.16,
+            )
+
+            # "Tümü" düzeyi dikey ayırıcının sağında bağımsız nokta + ±1 std hata çubuğu olarak çizilir
+            all_ort = float(by_shots["all"]["test_acc_mean"]) * 100.0
+            all_std = float(by_shots["all"]["test_acc_std"]) * 100.0
+            eksen.errorbar(
+                [_FEWSHOT_ALL_X + all_kaydirma[m_adi]],
+                [all_ort],
+                yerr=[all_std],
+                fmt=isaret,
+                color=renk,
+                markersize=6.8,
+                elinewidth=1.8,
+                capsize=4.0,
+            )
+
+        _configure_fewshot_log_and_all_axis(eksen)
+        eksen.set_title(f"{panel_baslik} — Etiket Sayısına Göre Doğruluk", fontsize=11.5)
+        eksen.set_xlabel("Sınıf Başına Etiketli Eğitim Örneği (K, log ölçek) | Tümü")
+        if panel_idx == 0:
+            eksen.set_ylabel("Test Doğruluğu (%)")
+        eksen.legend(loc="lower right", frameon=True, fontsize=9.5)
+
+    fig.suptitle(
+        "Etiket Verimliliği (Few-Shot, Rastgele Bölme, 224×224, Ortalama ± 1 Std)",
+        fontsize=13,
+        y=1.02,
+    )
+    fig.tight_layout()
+    _atomic_save_figure(fig, fig_path)
+    print(f"Few-shot eğrisi kaydedildi: {fig_path}")
+    return True
+
+
+def plot_sat_minus_web_delta(bootstrap_df: pd.DataFrame, fig_path: Path) -> bool:
+    """
+    K düzeyine göre DINOv3-SAT - DINOv3-Web test doğruluğu farkını (%) ve %95 bootstrap
+    güven aralığı hata çubuklarını LP ve kNN için y = 0 referans çizgisiyle çizer (PROTOCOL.md 9 v1.7).
+    """
+    if _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    alt_df = bootstrap_df[
+        (bootstrap_df["split"] == "random")
+        & (bootstrap_df["resolution"] == 224)
+        & (bootstrap_df["metric"] == "test_acc")
+        & (bootstrap_df["model_a"] == "dinov3_sat")
+        & (bootstrap_df["model_b"] == "dinov3_web")
+        & (bootstrap_df["shots"].isin(["1", "5", "10", "100", "all"]))
+    ].copy()
+
+    fig, eksen = plt.subplots(figsize=(8.8, 5.3))
+    eksen.axhline(0.0, color="#222222", linestyle="--", linewidth=1.3, label="Fark = 0 (%)")
+
+    clf_stilleri = [
+        ("lp", "Linear Probe (LP)", "#0072B2", "o", -0.03),
+        ("knn", "k-En Yakın Komşu (kNN)", "#E69F00", "s", 0.03),
+    ]
+
+    for clf_adi, etiket, renk, isaret, x_kay in clf_stilleri:
+        c_df = alt_df[alt_df["classifier"] == clf_adi]
+        by_shots = {str(r["shots"]): r for r in c_df.to_dict(orient="records")}
+
+        obs_k = np.array([float(by_shots[str(k)]["observed_diff"]) * 100.0 for k in _FEWSHOT_NUMERIC_K])
+        low_k = np.array([float(by_shots[str(k)]["ci_low"]) * 100.0 for k in _FEWSHOT_NUMERIC_K])
+        high_k = np.array([float(by_shots[str(k)]["ci_high"]) * 100.0 for k in _FEWSHOT_NUMERIC_K])
+        yerr_k = np.vstack([np.maximum(obs_k - low_k, 0.0), np.maximum(high_k - obs_k, 0.0)])
+
+        eksen.errorbar(
+            _FEWSHOT_LOG_X + x_kay,
+            obs_k,
+            yerr=yerr_k,
+            color=renk,
+            marker=isaret,
+            linestyle="-",
+            linewidth=2.0,
+            markersize=6.2,
+            capsize=4.0,
+            elinewidth=1.6,
+            label=f"{etiket} (%95 GA)",
+        )
+
+        obs_all = float(by_shots["all"]["observed_diff"]) * 100.0
+        low_all = float(by_shots["all"]["ci_low"]) * 100.0
+        high_all = float(by_shots["all"]["ci_high"]) * 100.0
+        yerr_all = np.array([[max(obs_all - low_all, 0.0)], [max(high_all - obs_all, 0.0)]])
+
+        eksen.errorbar(
+            [_FEWSHOT_ALL_X + x_kay],
+            [obs_all],
+            yerr=yerr_all,
+            fmt=isaret,
+            color=renk,
+            markersize=6.8,
+            capsize=4.5,
+            elinewidth=1.8,
+        )
+
+    _configure_fewshot_log_and_all_axis(eksen)
+    eksen.set_title(
+        "Etiket Sayısına Göre DINOv3-SAT − DINOv3-Web Doğruluk Farkı (%95 Bootstrap GA)",
+        fontsize=11.5,
+    )
+    eksen.set_xlabel("Sınıf Başına Etiketli Eğitim Örneği (K, log ölçek) | Tümü")
+    eksen.set_ylabel("Test Doğruluğu Farkı: DINOv3-SAT − DINOv3-Web (%)")
+    eksen.legend(loc="best", frameon=True)
+    fig.tight_layout()
+    _atomic_save_figure(fig, fig_path)
+    print(f"SAT - Web fark grafiği kaydedildi: {fig_path}")
+    return True
+
+
+def compute_e1_mean_normalized_confusion_matrices(
+    index_df: pd.DataFrame,
+    random_test_idx: np.ndarray,
+    pred_dir: Path,
+    class_names: Sequence[str] = CLASS_NAMES,
+) -> dict[str, np.ndarray]:
+    """
+    E1 (random, 224, all) koşulunda SAT, Web, CLIP (LP, 10 seed) ve ResNet-18 (finetune, 5 seed)
+    için her seed'in karışıklık matrisini satır bazında normalize eder ve seed ortalamasını döndürür.
+    """
+    all_labels = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+    test_idx = np.asarray(random_test_idx, dtype=np.int64)
+    y_test = all_labels[test_idx]
+    n_test = len(y_test)
+    n_sinif = len(class_names)
+    etiketler = np.arange(n_sinif, dtype=np.int64)
+
+    ayarlar: list[tuple[str, str, Sequence[int]]] = [
+        ("dinov3_sat", "lp", FROZEN_SEEDS),
+        ("dinov3_web", "lp", FROZEN_SEEDS),
+        ("clip", "lp", FROZEN_SEEDS),
+        ("resnet18", "finetune", RESNET_SEEDS),
+    ]
+    sonuc: dict[str, np.ndarray] = {}
+    for m_adi, clf_adi, tohumlar in ayarlar:
+        tahminler = load_condition_seed_predictions(
+            model=m_adi,
+            resolution=224,
+            split="random",
+            shots="all",
+            classifier=clf_adi,
+            seeds=tohumlar,
+            pred_dir=pred_dir,
+            expected_n_test=n_test,
+            num_classes=n_sinif,
+        )
+        seed_matrisleri: list[np.ndarray] = []
+        for s_i in range(tahminler.shape[0]):
+            cm = confusion_matrix(y_test, tahminler[s_i], labels=etiketler).astype(np.float64)
+            satir_toplam = np.maximum(cm.sum(axis=1, keepdims=True), 1.0)
+            seed_matrisleri.append(cm / satir_toplam)
+        sonuc[m_adi] = np.mean(np.stack(seed_matrisleri, axis=0), axis=0)
+    return sonuc
+
+
+def plot_e1_confusion_matrices(
+    cm_dict: Mapping[str, np.ndarray],
+    fig_path: Path,
+    class_names: Sequence[str] = CLASS_NAMES,
+    force_redraw: bool = False,
+) -> bool:
+    """E1 satır bazında normalize ortalama karışıklık matrislerini (%) 2x2 panelde çizer."""
+    if not force_redraw and _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    fig, eksenler = plt.subplots(2, 2, figsize=(15.5, 13.8))
+    model_sirasi = [
+        ("dinov3_sat", "LP, 10 Tohum Ort."),
+        ("dinov3_web", "LP, 10 Tohum Ort."),
+        ("clip", "LP, 10 Tohum Ort."),
+        ("resnet18", "5 Tohum Ort."),
+    ]
+    n_sinif = len(class_names)
+    son_im = None
+
+    for idx, (m_adi, alt_bilgi) in enumerate(model_sirasi):
+        eksen = eksenler[idx // 2, idx % 2]
+        mat_yuzde = cm_dict[m_adi] * 100.0
+        son_im = eksen.imshow(mat_yuzde, cmap="Blues", vmin=0.0, vmax=100.0, aspect="equal")
+
+        for i in range(n_sinif):
+            for j in range(n_sinif):
+                deger = float(mat_yuzde[i, j])
+                metin = f"{deger:.1f}" if deger >= 0.05 else "0"
+                yazi_rengi = "white" if deger >= 52.0 else "#1a1a1a"
+                eksen.text(
+                    j,
+                    i,
+                    metin,
+                    ha="center",
+                    va="center",
+                    color=yazi_rengi,
+                    fontsize=7.8,
+                    fontweight="bold" if i == j else "normal",
+                )
+
+        eksen.set_title(f"{MODEL_DISPLAY_NAMES[m_adi]} ({alt_bilgi})", fontsize=11.5)
+        eksen.set_xticks(np.arange(n_sinif))
+        eksen.set_yticks(np.arange(n_sinif))
+        eksen.set_xticklabels(class_names, rotation=40, ha="right", fontsize=8.8)
+        eksen.set_yticklabels(class_names, fontsize=8.8)
+        eksen.set_xlabel("Tahmin Edilen Sınıf")
+        eksen.set_ylabel("Gerçek Sınıf")
+
+    fig.suptitle(
+        "E1 Karışıklık Matrisleri (Rastgele Bölme, 224×224, Satır Bazında Normalize Ortalama %)",
+        fontsize=13.5,
+        y=0.995,
+    )
+    fig.subplots_adjust(right=0.90, hspace=0.34, wspace=0.28)
+    cbar_ax = fig.add_axes([0.92, 0.14, 0.018, 0.72])
+    assert son_im is not None
+    cbar = fig.colorbar(son_im, cax=cbar_ax)
+    cbar.set_label("Satır Bazında Normalize Oran (%)", fontsize=10.5)
+    _atomic_save_figure(fig, fig_path)
+    print(f"Karışıklık matrisleri kaydedildi: {fig_path}")
+    return True
+
+
+E1_CONFUSION_MATRICES: dict[str, np.ndarray] | None = None
+
+if PHASE5_INPUTS_READY and SUMMARY_DF is not None and BOOTSTRAP_DF is not None:
+    assert INDEX_DF is not None and RANDOM_TEST_IDX is not None
+    plot_fewshot_curves(SUMMARY_DF, FEWSHOT_FIG_PATH)
+    plot_sat_minus_web_delta(BOOTSTRAP_DF, SAT_WEB_DELTA_FIG_PATH)
+    E1_CONFUSION_MATRICES = compute_e1_mean_normalized_confusion_matrices(
+        index_df=INDEX_DF,
+        random_test_idx=RANDOM_TEST_IDX,
+        pred_dir=PREDICTIONS_DIR,
+        class_names=CLASS_NAMES,
+    )
+    plot_e1_confusion_matrices(E1_CONFUSION_MATRICES, CONFUSION_FIG_PATH, class_names=CLASS_NAMES)
+
+# %%
+# 6.4 Öznitelik uzayı (t-SNE) ve Patch-PCA haritaları (PROTOCOL.md 9 v1.7)
+
+
+def select_canonical_test_subset_per_class(
+    test_idx: np.ndarray,
+    all_labels: np.ndarray,
+    per_class: int,
+    num_classes: int = 10,
+) -> np.ndarray:
+    """
+    Sabit test kümesi içinden her sınıf için kanonik sıradaki ilk per_class indeksi seçer
+    ve sınıf sırasıyla (0..num_classes-1) birleştirilmiş (num_classes * per_class,) int64 dizi döndürür.
+    """
+    sirali_test = np.sort(np.asarray(test_idx, dtype=np.int64))
+    etiketler = np.asarray(all_labels, dtype=np.int64)
+    secilenler: list[np.ndarray] = []
+    for sinif_no in range(int(num_classes)):
+        sinif_indeksleri = sirali_test[etiketler[sirali_test] == sinif_no]
+        assert len(sinif_indeksleri) >= int(per_class), (
+            f"Sınıf {sinif_no} için test kümesinde yeterli örnek yok: "
+            f"{len(sinif_indeksleri)} < {per_class}"
+        )
+        secilenler.append(sinif_indeksleri[: int(per_class)])
+    return np.concatenate(secilenler, axis=0).astype(np.int64)
+
+
+def _load_feature_rows_l2_normalized(
+    matrix_path: Path,
+    row_indices: np.ndarray,
+    expected_rows: int = TOTAL_IMAGES,
+    expected_dim: int = 2048,
+) -> np.ndarray:
+    """Öznitelik matrisinden seçili satırları bellek-eşlemeli okur ve satır bazında L2-normalize eder."""
+    arr = np.load(matrix_path, mmap_mode="r")
+    try:
+        assert arr.shape == (expected_rows, expected_dim) and arr.dtype == np.float32
+        alt = np.array(arr[np.asarray(row_indices, dtype=np.int64)], dtype=np.float32, copy=True)
+    finally:
+        if getattr(arr, "_mmap", None) is not None:
+            arr._mmap.close()
+    assert bool(np.isfinite(alt).all()), f"{matrix_path.name} alt kümesinde NaN/Inf!"
+    normlar = np.maximum(np.linalg.norm(alt, axis=1, keepdims=True), 1e-12)
+    return (alt / normlar).astype(np.float32)
+
+
+def compute_and_plot_tsne(
+    features_dir: Path,
+    index_df: pd.DataFrame,
+    random_test_idx: np.ndarray,
+    fig_path: Path,
+    is_kaggle: bool = IS_KAGGLE,
+    per_class: int = TSNE_SAMPLES_PER_CLASS,
+    perplexity: int = TSNE_PERPLEXITY,
+    random_state: int = TSNE_SEED,
+    class_names: Sequence[str] = CLASS_NAMES,
+) -> bool:
+    """
+    random_test.json içinden sınıf başına kanonik sıradaki ilk 200 görüntü (2.000 görüntü) üzerinde
+    224 px L2-normalize DINOv3-SAT ve DINOv3-Web özniteliklerinin t-SNE gömmesini yan yana çizer.
+    """
+    if _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    sat_yolu = features_dir / "dinov3_sat_224.npy"
+    web_yolu = features_dir / "dinov3_web_224.npy"
+    if not (sat_yolu.is_file() and web_yolu.is_file()):
+        if is_kaggle:
+            raise RuntimeError(
+                f"t-SNE üretimi için {sat_yolu} ve {web_yolu} dosyaları mevcut olmalıdır!"
+            )
+        print(
+            "BİLGİ: 224 px DINOv3 öznitelik matrisleri yerel diskte bulunmadığı için t-SNE görseli atlandı; "
+            "Kaggle koşusunda üretilecektir."
+        )
+        return False
+
+    all_labels = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+    alt_idx = select_canonical_test_subset_per_class(
+        test_idx=random_test_idx,
+        all_labels=all_labels,
+        per_class=per_class,
+        num_classes=len(class_names),
+    )
+    alt_etiketler = all_labels[alt_idx]
+
+    t0 = time.perf_counter()
+    x_sat = _load_feature_rows_l2_normalized(sat_yolu, alt_idx)
+    x_web = _load_feature_rows_l2_normalized(web_yolu, alt_idx)
+
+    gomme_sat = TSNE(
+        n_components=2,
+        perplexity=perplexity,
+        init="pca",
+        random_state=random_state,
+    ).fit_transform(x_sat)
+    gomme_web = TSNE(
+        n_components=2,
+        perplexity=perplexity,
+        init="pca",
+        random_state=random_state,
+    ).fit_transform(x_web)
+
+    sinif_paleti = plt.get_cmap("tab10")
+    fig, eksenler = plt.subplots(1, 2, figsize=(14.2, 6.2))
+    for p_i, (m_adi, gomme) in enumerate([("dinov3_sat", gomme_sat), ("dinov3_web", gomme_web)]):
+        eksen = eksenler[p_i]
+        for s_no, s_ismi in enumerate(class_names):
+            maske = alt_etiketler == s_no
+            eksen.scatter(
+                gomme[maske, 0],
+                gomme[maske, 1],
+                s=14,
+                alpha=0.78,
+                color=sinif_paleti(s_no),
+                label=s_ismi,
+                edgecolors="none",
+            )
+        eksen.set_title(f"{MODEL_DISPLAY_NAMES[m_adi]} (224×224, L2-Normalize)", fontsize=12)
+        eksen.set_xlabel("t-SNE Bileşen 1")
+        eksen.set_ylabel("t-SNE Bileşen 2")
+        eksen.grid(True, linestyle="--", alpha=0.25)
+
+    handles, labels = eksenler[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="lower center",
+        ncol=5,
+        frameon=True,
+        fontsize=9.5,
+        markerscale=1.6,
+        bbox_to_anchor=(0.5, -0.06),
+    )
+    fig.suptitle(
+        f"Öznitelik Uzayı Karşılaştırması — t-SNE (Rastgele Test Kümesi, Sınıf Başına İlk {per_class} Görüntü)",
+        fontsize=13,
+        y=1.01,
+    )
+    fig.tight_layout()
+    _atomic_save_figure(fig, fig_path)
+    print(f"t-SNE görseli kaydedildi ({time.perf_counter() - t0:.1f} sn): {fig_path}")
+    return True
+
+
+def compute_patch_pca_rgb_map(
+    patch_tokens: np.ndarray,
+    grid_size: int = PATCH_PCA_GRID_SIZE,
+) -> np.ndarray:
+    """
+    Tek bir görüntünün (grid_size^2, D) şeklindeki patch token dizisi üzerinde bağımsız
+    PCA(n_components=3, svd_solver='full') uygular; her bileşeni o görüntünün yamaları
+    içinde [0, 1] aralığına min-max ölçekleyerek (grid_size, grid_size, 3) float32 RGB döndürür.
+    """
+    yamalar = np.asarray(patch_tokens, dtype=np.float64)
+    beklenen_yama = int(grid_size) * int(grid_size)
+    assert yamalar.ndim == 2 and yamalar.shape[0] == beklenen_yama, (
+        f"Patch token şekli ({beklenen_yama}, D) olmalıydı, alınan: {yamalar.shape}"
+    )
+    assert yamalar.shape[1] >= PATCH_PCA_COMPONENTS, "Gizli boyut en az 3 olmalıdır."
+    assert bool(np.isfinite(yamalar).all()), "Patch token dizisinde NaN/Inf tespit edildi!"
+
+    # Sıfır varyanslı dejenerasyon durumunda PCA hatasını önlemek için kontrol
+    if float(np.max(np.abs(yamalar - yamalar[:1]))) <= 1e-12:
+        return np.zeros((int(grid_size), int(grid_size), 3), dtype=np.float32)
+
+    bilesenler = PCA(n_components=PATCH_PCA_COMPONENTS, svd_solver="full").fit_transform(yamalar)
+    rgb_duz = np.zeros((beklenen_yama, 3), dtype=np.float64)
+    for k in range(3):
+        sutun = bilesenler[:, k]
+        c_min = float(sutun.min())
+        c_max = float(sutun.max())
+        if c_max - c_min > 1e-12:
+            rgb_duz[:, k] = (sutun - c_min) / (c_max - c_min)
+        else:
+            rgb_duz[:, k] = 0.0
+
+    rgb_duz = np.clip(rgb_duz, 0.0, 1.0)
+    return rgb_duz.reshape(int(grid_size), int(grid_size), 3).astype(np.float32)
+
+
+def generate_patch_pca_figure(
+    rgb_uint8: np.ndarray | None,
+    index_df: pd.DataFrame,
+    random_test_idx: np.ndarray,
+    fig_path: Path,
+    is_kaggle: bool = IS_KAGGLE,
+    class_names: Sequence[str] = CLASS_NAMES,
+) -> bool:
+    """
+    random_test.json içinden her sınıfın kanonik sıradaki ilk görüntüsü (10 görüntü, 224 px) için
+    DINOv3-SAT ve DINOv3-Web modellerinden patch token'larını çıkarır (CLS ve register hariç)
+    ve 10x3 (Orijinal, DINOv3-SAT Patch-PCA, DINOv3-Web Patch-PCA) görselini üretir (PROTOCOL.md 9 v1.7).
+    """
+    if _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı (modeller yüklenmedi): {fig_path}")
+        return True
+
+    if rgb_uint8 is None or not torch.cuda.is_available():
+        if is_kaggle:
+            raise RuntimeError(
+                "Kaggle ortamında Patch-PCA üretimi için cache/eurosat_rgb_uint8.npy ve CUDA GPU mevcut olmalıdır!"
+            )
+        print(
+            "BİLGİ: RGB görüntü önbelleği veya CUDA GPU yerel ortamda bulunmadığı için Patch-PCA görseli atlandı; "
+            "Kaggle koşusunda üretilecektir."
+        )
+        return False
+
+    hf_token = get_hf_token(is_kaggle)
+    if not hf_token:
+        if is_kaggle:
+            raise RuntimeError("Patch-PCA için DINOv3 model erişiminde HF_TOKEN tanımlı olmalıdır!")
+        print("BİLGİ: HF_TOKEN ortam değişkeni tanımlı olmadığı için yerel ortamda Patch-PCA atlandı.")
+        return False
+
+    all_labels = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+    secili_idx = select_canonical_test_subset_per_class(
+        test_idx=random_test_idx,
+        all_labels=all_labels,
+        per_class=1,
+        num_classes=len(class_names),
+    )
+    orijinal_64 = np.array(rgb_uint8[secili_idx], dtype=np.uint8, copy=True)
+    device = torch.device("cuda")
+
+    pca_haritalari: dict[str, np.ndarray] = {}
+    param_sayilari: dict[str, int] = {}
+    beklenen_yama = PATCH_PCA_GRID_SIZE * PATCH_PCA_GRID_SIZE
+
+    for m_adi in ("dinov3_sat", "dinov3_web"):
+        spec = FROZEN_MODEL_SPECS[m_adi]
+        model, kontrol = load_and_verify_vision_backbone(
+            model_key=m_adi,
+            spec=spec,
+            rgb_sample_uint8=orijinal_64[:1],
+            device=device,
+            hf_token=hf_token,
+        )
+        param_sayilari[m_adi] = int(kontrol["total_params"])
+        num_reg = int(kontrol["num_register_tokens"])
+
+        try:
+            x_gpu = preprocess_rgb_batch(
+                orijinal_64,
+                resolution=224,
+                mean=MODEL_NORMALIZATION[m_adi]["mean"],
+                std=MODEL_NORMALIZATION[m_adi]["std"],
+            ).to(device)
+            with torch.inference_mode():
+                son_gizli = model(pixel_values=x_gpu).last_hidden_state
+            assert son_gizli.shape == (len(secili_idx), 1 + num_reg + beklenen_yama, 1024), (
+                f"{m_adi} token şekil uyuşmazlığı: {son_gizli.shape}"
+            )
+            assert bool(torch.isfinite(son_gizli).all()), f"{m_adi} Patch-PCA çıktısında NaN/Inf!"
+            patch_np = son_gizli[:, 1 + num_reg :, :].cpu().numpy()
+        finally:
+            del model
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        model_haritalari = np.stack(
+            [compute_patch_pca_rgb_map(patch_np[i], grid_size=PATCH_PCA_GRID_SIZE) for i in range(len(secili_idx))],
+            axis=0,
+        )
+        pca_haritalari[m_adi] = model_haritalari
+
+    assert param_sayilari["dinov3_sat"] == param_sayilari["dinov3_web"], (
+        "DINOv3-SAT ve DINOv3-Web parametre sayıları eşit olmalıdır!"
+    )
+
+    n_satir = len(secili_idx)
+    fig, eksenler = plt.subplots(n_satir, 3, figsize=(9.2, 2.35 * n_satir))
+    sutun_basliklari = [
+        "Orijinal Görüntü (64×64)",
+        f"{MODEL_DISPLAY_NAMES['dinov3_sat']} Patch-PCA",
+        f"{MODEL_DISPLAY_NAMES['dinov3_web']} Patch-PCA",
+    ]
+
+    for i, idx_kanonik in enumerate(secili_idx.tolist()):
+        sinif_ismi = str(index_df.loc[idx_kanonik, "class_name"])
+        dosya_adi = str(index_df.loc[idx_kanonik, "filename"])
+
+        eksenler[i, 0].imshow(orijinal_64[i], interpolation="nearest")
+        eksenler[i, 1].imshow(pca_haritalari["dinov3_sat"][i], interpolation="nearest")
+        eksenler[i, 2].imshow(pca_haritalari["dinov3_web"][i], interpolation="nearest")
+
+        eksenler[i, 0].set_ylabel(f"{sinif_ismi}\n({dosya_adi})", fontsize=8.8)
+        for j in range(3):
+            eksenler[i, j].set_xticks([])
+            eksenler[i, j].set_yticks([])
+            if i == 0:
+                eksenler[i, j].set_title(sutun_basliklari[j], fontsize=10.5, fontweight="bold")
+
+    fig.suptitle(
+        "DINOv3 Patch-PCA Haritaları (Rastgele Test Kümesi, Sınıf Başına İlk Görüntü, 224×224 → 14×14)",
+        fontsize=12.5,
+        y=0.995,
+    )
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.99])
+    _atomic_save_figure(fig, fig_path)
+    print(f"Patch-PCA görseli kaydedildi: {fig_path}")
+    return True
+
+
+if INDEX_DF is not None and RANDOM_TEST_IDX is not None:
+    compute_and_plot_tsne(
+        features_dir=FEATURES_DIR,
+        index_df=INDEX_DF,
+        random_test_idx=RANDOM_TEST_IDX,
+        fig_path=TSNE_FIG_PATH,
+        is_kaggle=IS_KAGGLE,
+    )
+    generate_patch_pca_figure(
+        rgb_uint8=RGB_UINT8,
+        index_df=INDEX_DF,
+        random_test_idx=RANDOM_TEST_IDX,
+        fig_path=PATCH_PCA_FIG_PATH,
+        is_kaggle=IS_KAGGLE,
+    )
 
 # %% [markdown]
 # ## 7. Ablasyon
+#
+# Bu bölümde giriş çözünürlüğünün (**E3:** `64 / 128 / 224 px`) ve veri bölme stratejisinin (**E4:** `rastgele` vs. `coğrafi` blok bölmesi) test doğruluğu üzerindeki etkileri görselleştirilir; ardından `H₃` bulgusunu açıklamak üzere test görüntülerinin `eğitim ∪ doğrulama` kümesindeki en yakın komşuya küresel büyük daire (Haversine) mesafesi **betimsel ek analiz** olarak incelenir (`PROTOCOL.md` Bölüm 8.4 ve 9, `v1.7`).
+
+# %%
+# 7.1 Çözünürlük (E3) ve bölme (E4) ablasyon görselleri (PROTOCOL.md 7, 9 v1.7)
+
+
+def plot_resolution_ablation(summary_df: pd.DataFrame, fig_path: Path) -> bool:
+    """
+    E3 çözünürlük deneyini (64, 128, 224 px; DINOv3-SAT ve DINOv3-Web; % ölçeği, ±1 std)
+    2x2 panel düzeninde (LP / kNN x K=10 / K=Tümü) çizer (PROTOCOL.md 9 v1.7).
+    """
+    if _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    alt_df = summary_df[
+        (summary_df["split"] == "random")
+        & (summary_df["model"].isin(["dinov3_sat", "dinov3_web"]))
+        & (summary_df["shots"].isin(["10", "all"]))
+    ].copy()
+
+    cozunurlukler = [64, 128, 224]
+    satir_paneller = [("lp", "Linear Probe (LP)"), ("knn", "k-En Yakın Komşu (kNN)")]
+    sutun_paneller = [("10", "Az Etiketli (K = 10)"), ("all", "Tam Veri (K = Tümü)")]
+
+    fig, eksenler = plt.subplots(2, 2, figsize=(12.4, 8.8), sharex=True)
+    for r_i, (clf_adi, clf_baslik) in enumerate(satir_paneller):
+        for c_i, (shots_str, shots_baslik) in enumerate(sutun_paneller):
+            eksen = eksenler[r_i, c_i]
+            panel_df = alt_df[(alt_df["classifier"] == clf_adi) & (alt_df["shots"] == shots_str)]
+            for m_adi in ("dinov3_sat", "dinov3_web"):
+                m_df = panel_df[panel_df["model"] == m_adi].set_index("resolution")
+                y_ort = np.array([float(m_df.loc[coz, "test_acc_mean"]) * 100.0 for coz in cozunurlukler])
+                y_std = np.array([float(m_df.loc[coz, "test_acc_std"]) * 100.0 for coz in cozunurlukler])
+
+                renk = MODEL_COLORS[m_adi]
+                eksen.plot(
+                    cozunurlukler,
+                    y_ort,
+                    color=renk,
+                    linestyle=MODEL_LINESTYLES[m_adi],
+                    marker=MODEL_MARKERS[m_adi],
+                    linewidth=2.1,
+                    markersize=6.5,
+                    label=MODEL_DISPLAY_NAMES[m_adi],
+                )
+                eksen.fill_between(
+                    cozunurlukler,
+                    y_ort - y_std,
+                    y_ort + y_std,
+                    color=renk,
+                    alpha=0.17,
+                )
+
+            eksen.set_title(f"{clf_baslik} — {shots_baslik}", fontsize=11.2)
+            eksen.set_xticks(cozunurlukler)
+            eksen.set_xticklabels(["64×64", "128×128", "224×224"])
+            if r_i == 1:
+                eksen.set_xlabel("Giriş Çözünürlüğü (piksel)")
+            if c_i == 0:
+                eksen.set_ylabel("Test Doğruluğu (%)")
+            eksen.grid(True, linestyle="--", alpha=0.35)
+            eksen.legend(loc="lower right", frameon=True, fontsize=9.5)
+
+    fig.suptitle(
+        "E3 Çözünürlük Ablasyonu (Rastgele Bölme, 10 Tohum Ortalaması ± 1 Std)",
+        fontsize=13,
+        y=1.01,
+    )
+    fig.tight_layout()
+    _atomic_save_figure(fig, fig_path)
+    print(f"Çözünürlük ablasyon grafiği kaydedildi: {fig_path}")
+    return True
+
+
+def plot_split_comparison(
+    summary_df: pd.DataFrame,
+    fig_path: Path,
+    force_redraw: bool = False,
+) -> bool:
+    """
+    E4 bölme karşılaştırmasını (224 px, K=Tümü; Rastgele vs. Coğrafi bölme; % ölçeği, ±1 std)
+    LP ve kNN için 1x2 panelde sabit model renkleriyle çizer (PROTOCOL.md 9 v1.7).
+    """
+    if not force_redraw and _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    from matplotlib.patches import Patch
+
+    alt_df = summary_df[
+        (summary_df["resolution"] == 224)
+        & (summary_df["shots"] == "all")
+        & (summary_df["model"].isin(["dinov3_sat", "dinov3_web", "clip"]))
+    ].copy()
+
+    en_dusuk_deger = float(
+        (alt_df["test_acc_mean"] * 100.0 - alt_df["test_acc_std"] * 100.0).min()
+    )
+    alt_y_sinir = max(0.0, math.floor((en_dusuk_deger - 5.0) / 5.0) * 5.0)
+
+    modeller = ["dinov3_sat", "dinov3_web", "clip"]
+    x_merkez = np.arange(len(modeller), dtype=np.float64)
+    cubuk_genislik = 0.34
+
+    fig, eksenler = plt.subplots(1, 2, figsize=(13.0, 5.4), sharey=True)
+    paneller = [("lp", "Linear Probe (LP)"), ("knn", "k-En Yakın Komşu (kNN)")]
+
+    for p_i, (clf_adi, p_baslik) in enumerate(paneller):
+        eksen = eksenler[p_i]
+        p_df = alt_df[alt_df["classifier"] == clf_adi]
+
+        for m_idx, m_adi in enumerate(modeller):
+            renk = MODEL_COLORS[m_adi]
+            r_satir = p_df[(p_df["model"] == m_adi) & (p_df["split"] == "random")].iloc[0]
+            g_satir = p_df[(p_df["model"] == m_adi) & (p_df["split"] == "geo")].iloc[0]
+
+            r_ort, r_std = float(r_satir["test_acc_mean"]) * 100.0, float(r_satir["test_acc_std"]) * 100.0
+            g_ort, g_std = float(g_satir["test_acc_mean"]) * 100.0, float(g_satir["test_acc_std"]) * 100.0
+
+            x_r = x_merkez[m_idx] - cubuk_genislik / 2.0
+            x_g = x_merkez[m_idx] + cubuk_genislik / 2.0
+
+            eksen.bar(
+                x_r,
+                r_ort,
+                width=cubuk_genislik,
+                yerr=r_std,
+                capsize=4.0,
+                color=renk,
+                alpha=0.90,
+                edgecolor="#222222",
+                linewidth=0.9,
+            )
+            eksen.bar(
+                x_g,
+                g_ort,
+                width=cubuk_genislik,
+                yerr=g_std,
+                capsize=4.0,
+                color=renk,
+                alpha=0.38,
+                edgecolor=renk,
+                linewidth=1.5,
+                hatch="//",
+            )
+            eksen.text(x_r, r_ort + r_std + 0.25, f"{r_ort:.1f}", ha="center", va="bottom", fontsize=8.8)
+            eksen.text(x_g, g_ort + g_std + 0.25, f"{g_ort:.1f}", ha="center", va="bottom", fontsize=8.8)
+
+        eksen.set_title(f"{p_baslik} — Rastgele ve Coğrafi Bölme", fontsize=11.5)
+        eksen.set_xticks(x_merkez)
+        eksen.set_xticklabels([MODEL_DISPLAY_NAMES[m] for m in modeller], fontsize=10)
+        if p_i == 0:
+            eksen.set_ylabel("Test Doğruluğu (%)")
+        eksen.set_ylim(alt_y_sinir, 101.5)
+        eksen.grid(True, axis="y", linestyle="--", alpha=0.35)
+
+        bolme_lejant = [
+            Patch(facecolor="#555555", alpha=0.90, edgecolor="#222222", label="Rastgele Bölme"),
+            Patch(facecolor="#555555", alpha=0.35, edgecolor="#222222", hatch="//", label="Coğrafi Bölme"),
+        ]
+        eksen.legend(handles=bolme_lejant, loc="lower right", frameon=True, fontsize=9.5)
+
+    fig.suptitle(
+        "E4 Veri Bölme Stratejisi Karşılaştırması (224×224, Tam Veri, 10 Tohum Ortalaması ± 1 Std)",
+        fontsize=13,
+        y=1.02,
+    )
+    fig.tight_layout()
+    _atomic_save_figure(fig, fig_path)
+    print(f"Bölme karşılaştırma grafiği kaydedildi: {fig_path}")
+    return True
+
+
+if PHASE5_INPUTS_READY and SUMMARY_DF is not None:
+    plot_resolution_ablation(SUMMARY_DF, RESOLUTION_FIG_PATH)
+    plot_split_comparison(SUMMARY_DF, SPLIT_COMP_FIG_PATH)
+
+# %%
+# 7.2 Betimsel ek analiz (hipotez kararını etkilemez): Test -> Eğitim+Doğrulama en yakın Haversine mesafesi (PROTOCOL.md 8.4 v1.7)
+
+
+def haversine_distance_matrix_km(
+    lat1_deg: np.ndarray,
+    lon1_deg: np.ndarray,
+    lat2_deg: np.ndarray,
+    lon2_deg: np.ndarray,
+    radius_km: float = EARTH_RADIUS_KM,
+) -> np.ndarray:
+    """
+    (N1,) ve (N2,) derece cinsinden WGS84 enlem/boylam dizileri arasındaki (N1, N2)
+    büyük daire (Haversine) mesafe matrisini km cinsinden float64 olarak hesaplar.
+    """
+    phi1 = np.radians(np.asarray(lat1_deg, dtype=np.float64))[:, None]
+    lam1 = np.radians(np.asarray(lon1_deg, dtype=np.float64))[:, None]
+    phi2 = np.radians(np.asarray(lat2_deg, dtype=np.float64))[None, :]
+    lam2 = np.radians(np.asarray(lon2_deg, dtype=np.float64))[None, :]
+
+    dphi = phi2 - phi1
+    dlam = lam2 - lam1
+    a = np.sin(dphi * 0.5) ** 2 + np.cos(phi1) * np.cos(phi2) * (np.sin(dlam * 0.5) ** 2)
+    a = np.clip(a, 0.0, 1.0)
+    return 2.0 * float(radius_km) * np.arcsin(np.sqrt(a))
+
+
+def compute_nearest_trainval_distances_km(
+    geo_coords_df: pd.DataFrame,
+    test_idx: np.ndarray,
+    train_idx: np.ndarray,
+    val_idx: np.ndarray,
+    radius_km: float = EARTH_RADIUS_KM,
+    chunk_size: int = 512,
+) -> tuple[np.ndarray, int]:
+    """
+    Verilen bölmede (matched == True olan görüntüler üzerinde) her test görüntüsünün
+    eğitim U doğrulama kümesindeki en yakın görüntüye Haversine mesafesini (km) bloklu hesaplar.
+    """
+    te_arr = np.asarray(test_idx, dtype=np.int64)
+    trval_arr = np.union1d(
+        np.asarray(train_idx, dtype=np.int64),
+        np.asarray(val_idx, dtype=np.int64),
+    )
+    assert set(te_arr.tolist()).isdisjoint(set(trval_arr.tolist())), (
+        "Test ve eğitim+doğrulama kümeleri kesişemez!"
+    )
+
+    eslesen = geo_coords_df["matched"].to_numpy(dtype=bool)
+    lat_tum = geo_coords_df["lat"].to_numpy(dtype=np.float64)
+    lon_tum = geo_coords_df["lon"].to_numpy(dtype=np.float64)
+
+    te_gecerli = te_arr[eslesen[te_arr]]
+    ref_gecerli = trval_arr[eslesen[trval_arr]]
+    assert len(te_gecerli) > 0 and len(ref_gecerli) > 0
+
+    lat_te, lon_te = lat_tum[te_gecerli], lon_tum[te_gecerli]
+    lat_ref, lon_ref = lat_tum[ref_gecerli], lon_tum[ref_gecerli]
+    assert bool(np.isfinite(lat_te).all() and np.isfinite(lon_te).all())
+    assert bool(np.isfinite(lat_ref).all() and np.isfinite(lon_ref).all())
+
+    en_yakin_km = np.empty(len(te_gecerli), dtype=np.float64)
+    for bas in range(0, len(te_gecerli), int(chunk_size)):
+        bit = min(bas + int(chunk_size), len(te_gecerli))
+        d_mat = haversine_distance_matrix_km(
+            lat1_deg=lat_te[bas:bit],
+            lon1_deg=lon_te[bas:bit],
+            lat2_deg=lat_ref,
+            lon2_deg=lon_ref,
+            radius_km=radius_km,
+        )
+        en_yakin_km[bas:bit] = d_mat.min(axis=1)
+    return en_yakin_km, int(len(ref_gecerli))
+
+
+def summarize_nearest_distances_km(
+    split_name: str,
+    seed: int,
+    distances_km: np.ndarray,
+    n_trainval: int,
+    near_threshold_km: float = SPATIAL_NEAR_THRESHOLD_KM,
+) -> dict[str, Any]:
+    """En yakın komşu mesafe dizisinin çeyrekliklerini ve < 1 km oranını özetler."""
+    d = np.asarray(distances_km, dtype=np.float64)
+    assert len(d) > 0 and bool(np.isfinite(d).all())
+    p25, med, p75 = np.percentile(d, [25.0, 50.0, 75.0])
+    yakin_maske = d < float(near_threshold_km)
+    return {
+        "split": str(split_name),
+        "seed": int(seed),
+        "n_test": int(len(d)),
+        "n_trainval": int(n_trainval),
+        "min_km": float(d.min()),
+        "p25_km": float(p25),
+        "median_km": float(med),
+        "p75_km": float(p75),
+        "mean_km": float(d.mean()),
+        "max_km": float(d.max()),
+        "lt_1km_count": int(np.sum(yakin_maske)),
+        "lt_1km_ratio": float(np.mean(yakin_maske)),
+    }
+
+
+def plot_spatial_nearest_distance_distribution(
+    dist_random_km: np.ndarray,
+    dist_geo_km: np.ndarray,
+    fig_path: Path,
+    near_threshold_km: float = SPATIAL_NEAR_THRESHOLD_KM,
+) -> bool:
+    """
+    Rastgele (seed 0) ve coğrafi (seed 0) bölmelerde test -> eğitim+doğrulama en yakın Haversine
+    mesafesinin log-ölçekli histogramını (%) ve birikimli dağılım fonksiyonunu (ECDF, %) çizer.
+    """
+    if _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    alt_sinir = 0.05
+    ust_sinir = max(float(dist_random_km.max()), float(dist_geo_km.max()), 100.0) * 1.15
+    kutular = np.logspace(np.log10(alt_sinir), np.log10(ust_sinir), 42)
+
+    d_r_kirp = np.clip(dist_random_km, alt_sinir, ust_sinir)
+    d_g_kirp = np.clip(dist_geo_km, alt_sinir, ust_sinir)
+
+    fig, eksenler = plt.subplots(1, 2, figsize=(13.4, 5.2))
+
+    # Sol panel: Yüzde ağırlıklı log-x histogram
+    eksen_h = eksenler[0]
+    eksen_h.hist(
+        d_r_kirp,
+        bins=kutular,
+        weights=np.full(len(d_r_kirp), 100.0 / len(d_r_kirp)),
+        color="#0072B2",
+        alpha=0.55,
+        edgecolor="#004c77",
+        linewidth=0.6,
+        label="Rastgele Bölme (Tohum 0)",
+    )
+    eksen_h.hist(
+        d_g_kirp,
+        bins=kutular,
+        weights=np.full(len(d_g_kirp), 100.0 / len(d_g_kirp)),
+        color="#D55E00",
+        alpha=0.55,
+        edgecolor="#8c3d00",
+        linewidth=0.6,
+        label="Coğrafi Bölme (Tohum 0)",
+    )
+    eksen_h.axvline(near_threshold_km, color="#111111", linestyle="--", linewidth=1.4, label="1,0 km Eşiği")
+    eksen_h.set_xscale("log")
+    eksen_h.set_title("En Yakın Komşu Mesafesi Dağılımı (Histogram)", fontsize=11.5)
+    eksen_h.set_xlabel("En Yakın Eğitim+Doğrulama Görüntüsüne Mesafe (km, log ölçek)")
+    eksen_h.set_ylabel("Test Görüntüsü Oranı (%)")
+    eksen_h.grid(True, which="major", linestyle="--", alpha=0.35)
+    eksen_h.legend(loc="upper right", frameon=True, fontsize=9.2)
+
+    # Sağ panel: Birikimli dağılım (ECDF, %)
+    eksen_e = eksenler[1]
+    for d_ham, etiket, renk, stil in [
+        (dist_random_km, "Rastgele Bölme (Tohum 0)", "#0072B2", "-"),
+        (dist_geo_km, "Coğrafi Bölme (Tohum 0)", "#D55E00", "-"),
+    ]:
+        sirali = np.sort(np.clip(d_ham, alt_sinir, ust_sinir))
+        ecdf_y = np.arange(1, len(sirali) + 1, dtype=np.float64) * (100.0 / len(sirali))
+        oran_1km = float(np.mean(d_ham < near_threshold_km)) * 100.0
+        eksen_e.step(
+            sirali,
+            ecdf_y,
+            where="post",
+            color=renk,
+            linestyle=stil,
+            linewidth=2.2,
+            label=f"{etiket} (<1 km: %{oran_1km:.1f})",
+        )
+
+    eksen_e.axvline(near_threshold_km, color="#111111", linestyle="--", linewidth=1.4, label="1,0 km Eşiği")
+    eksen_e.set_xscale("log")
+    eksen_e.set_ylim(0.0, 102.0)
+    eksen_e.set_title("Birikimli Mesafe Dağılımı (ECDF)", fontsize=11.5)
+    eksen_e.set_xlabel("En Yakın Eğitim+Doğrulama Görüntüsüne Mesafe (km, log ölçek)")
+    eksen_e.set_ylabel("Birikimli Test Görüntüsü Oranı (%)")
+    eksen_e.grid(True, which="major", linestyle="--", alpha=0.35)
+    eksen_e.legend(loc="lower right", frameon=True, fontsize=9.2)
+
+    fig.suptitle(
+        "Betimsel Mekânsal Yakınlık Analizi: Test Kümesinden Eğitim+Doğrulama Kümesine En Yakın Haversine Mesafesi",
+        fontsize=12.5,
+        y=1.02,
+    )
+    fig.tight_layout()
+    _atomic_save_figure(fig, fig_path)
+    print(f"Mekânsal yakınlık dağılım grafiği kaydedildi: {fig_path}")
+    return True
+
+
+def run_spatial_leakage_descriptive_analysis(
+    geo_coords_df: pd.DataFrame,
+    random_test_idx: np.ndarray,
+    random_splits: Mapping[int, Mapping[str, np.ndarray]],
+    geo_test_info: Mapping[str, Any],
+    geo_splits: Mapping[int, Mapping[str, Any]],
+    csv_path: Path,
+    fig_path: Path,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """
+    Betimsel mekânsal yakınlık analizini dosya bazlı devam ettirme (resume) desteğiyle yürütür;
+    results/spatial_nearest_distance_summary.csv ve figures/mekansal_yakinlik_dagilimi.png üretir.
+    """
+    csv_hazir = False
+    ozet_df: pd.DataFrame | None = None
+    if csv_path.is_file():
+        aday = pd.read_csv(csv_path)
+        if list(aday.columns) == SPATIAL_DIST_COLUMNS and len(aday) == 2:
+            ozet_df = aday
+            csv_hazir = True
+
+    fig_hazir = _is_valid_png(fig_path)
+    if csv_hazir and fig_hazir and ozet_df is not None:
+        print(f"Mekânsal yakınlık tablosu ve görseli mevcut, yüklendi: {csv_path}")
+        return ozet_df
+
+    d_rand, n_ref_rand = compute_nearest_trainval_distances_km(
+        geo_coords_df=geo_coords_df,
+        test_idx=random_test_idx,
+        train_idx=random_splits[seed]["train"],
+        val_idx=random_splits[seed]["val"],
+    )
+    d_geo, n_ref_geo = compute_nearest_trainval_distances_km(
+        geo_coords_df=geo_coords_df,
+        test_idx=np.asarray(geo_test_info["test"], dtype=np.int64),
+        train_idx=geo_splits[seed]["train"],
+        val_idx=geo_splits[seed]["val"],
+    )
+
+    if not csv_hazir or ozet_df is None:
+        satirlar = [
+            summarize_nearest_distances_km("random", seed, d_rand, n_ref_rand),
+            summarize_nearest_distances_km("geo", seed, d_geo, n_ref_geo),
+        ]
+        ozet_df = pd.DataFrame(satirlar, columns=SPATIAL_DIST_COLUMNS)
+        _atomic_write_csv(ozet_df, csv_path)
+        print(f"Mekânsal yakınlık özet tablosu üretildi: {csv_path}")
+
+    plot_spatial_nearest_distance_distribution(d_rand, d_geo, fig_path)
+    return ozet_df
+
+
+SPATIAL_DIST_SUMMARY_DF: pd.DataFrame | None = None
+
+if (
+    GEO_COORDS_DF is not None
+    and RANDOM_TEST_IDX is not None
+    and RANDOM_SPLITS
+    and GEO_TEST_INFO is not None
+    and GEO_SPLITS
+):
+    SPATIAL_DIST_SUMMARY_DF = run_spatial_leakage_descriptive_analysis(
+        geo_coords_df=GEO_COORDS_DF,
+        random_test_idx=RANDOM_TEST_IDX,
+        random_splits=RANDOM_SPLITS,
+        geo_test_info=GEO_TEST_INFO,
+        geo_splits=GEO_SPLITS,
+        csv_path=SPATIAL_DIST_CSV_PATH,
+        fig_path=SPATIAL_DIST_FIG_PATH,
+        seed=0,
+    )
+    print("\n=== Betimsel Ek Analiz: Test -> Eğitim+Doğrulama En Yakın Haversine Mesafesi (km) ===")
+    print(SPATIAL_DIST_SUMMARY_DF.to_string(index=False))
 
 # %% [markdown]
 # ## 8. Başarısızlık analizi
+#
+# `PROTOCOL.md` Bölüm 9 (`v1.7`) uyarınca **E1 (`random`, `224 px`, `shots="all"`), Linear Probe (`lp`), `seed 0`** koşulu üzerinde iki tamamlayıcı hata incelemesi yapılır:
+# 1. **DINOv3-SAT en yüksek olasılıklı 5 yanlış tahmin:** Yanlış sınıflandırılan test görüntüleri tahmin olasılığına göre azalan (eşitlikte kanonik indeks artan) sırada sıralanarak ilk 5 örnek `results/failure_top5_sat.csv` ve `figures/basarisizlik_sat_en_yuksek_guvenli_5.png` dosyalarına kaydedilir.
+# 2. **DINOv3-SAT ve DINOv3-Web anlaşmazlık analizi:** `SAT yanlış / Web doğru` ile `SAT doğru / Web yanlış` kümelerinin toplam sayıları raporlanır; her iki kümeden **yanılan modelin tahmin olasılığı en yüksek 3 örnek** (eşitlikte küçük kanonik indeks) seçilerek `results/failure_sat_vs_web.csv` ve `figures/basarisizlik_sat_web_karsilastirma.png` üretilir.
+
+# %%
+# 8.1 E1, LP, seed 0 başarısızlık tabloları ve görselleri (PROTOCOL.md 9, 12 v1.7)
+
+
+def analyze_e1_seed0_failures(
+    index_df: pd.DataFrame,
+    random_test_idx: np.ndarray,
+    pred_dir: Path,
+    class_names: Sequence[str] = CLASS_NAMES,
+    top_k_errors: int = 5,
+    disagreement_k: int = 3,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int]]:
+    """
+    E1, LP, seed 0 koşularının (dinov3_sat ve dinov3_web) softmax olasılıklarından:
+    1) DINOv3-SAT'ın en yüksek olasılıklı top_k_errors yanlış tahmin tablosunu,
+    2) SAT/Web anlaşmazlık gruplarından yanılan modelin güveni en yüksek disagreement_k örnek tablosunu,
+    3) 2x2 mutabakat sayılarını döndürür.
+    """
+    rid_sat = make_run_id("dinov3_sat", 224, "random", "all", "lp", 0)
+    rid_web = make_run_id("dinov3_web", 224, "random", "all", "lp", 0)
+    yol_sat = pred_dir / f"{rid_sat}.npy"
+    yol_web = pred_dir / f"{rid_web}.npy"
+
+    test_idx = np.asarray(random_test_idx, dtype=np.int64)
+    n_test = len(test_idx)
+    n_sinif = len(class_names)
+    assert validate_prediction_probs_file(yol_sat, expected_rows=n_test, num_classes=n_sinif)
+    assert validate_prediction_probs_file(yol_web, expected_rows=n_test, num_classes=n_sinif)
+
+    probs_sat = np.load(yol_sat)
+    probs_web = np.load(yol_web)
+
+    all_labels = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+    filenames = index_df["filename"].astype(str).to_numpy()
+    y_true = all_labels[test_idx]
+
+    sira_araligi = np.arange(n_test, dtype=np.int64)
+    sat_pred = np.argmax(probs_sat, axis=1).astype(np.int64)
+    sat_conf = probs_sat[sira_araligi, sat_pred].astype(np.float64)
+    sat_true_prob = probs_sat[sira_araligi, y_true].astype(np.float64)
+
+    web_pred = np.argmax(probs_web, axis=1).astype(np.int64)
+    web_conf = probs_web[sira_araligi, web_pred].astype(np.float64)
+
+    sat_dogru = sat_pred == y_true
+    web_dogru = web_pred == y_true
+
+    sayilar = {
+        "n_test": int(n_test),
+        "both_correct": int(np.sum(sat_dogru & web_dogru)),
+        "sat_wrong_web_right": int(np.sum((~sat_dogru) & web_dogru)),
+        "sat_right_web_wrong": int(np.sum(sat_dogru & (~web_dogru))),
+        "both_wrong": int(np.sum((~sat_dogru) & (~web_dogru))),
+    }
+    assert (
+        sayilar["both_correct"]
+        + sayilar["sat_wrong_web_right"]
+        + sayilar["sat_right_web_wrong"]
+        + sayilar["both_wrong"]
+        == n_test
+    )
+
+    # 1) DINOv3-SAT yanlış tahminleri içinde tahmin olasılığı en yüksek ilk 5 örnek
+    sat_yanlis_konumlar = np.flatnonzero(~sat_dogru).tolist()
+    sat_yanlis_sirali = sorted(
+        sat_yanlis_konumlar,
+        key=lambda p: (-float(sat_conf[p]), int(test_idx[p])),
+    )[: int(top_k_errors)]
+
+    top5_satirlar: list[dict[str, Any]] = []
+    for sira, p in enumerate(sat_yanlis_sirali, start=1):
+        kanonik_i = int(test_idx[p])
+        g_lbl = int(y_true[p])
+        s_lbl = int(sat_pred[p])
+        w_lbl = int(web_pred[p])
+        top5_satirlar.append(
+            {
+                "rank": int(sira),
+                "index": kanonik_i,
+                "filename": str(filenames[kanonik_i]),
+                "true_label": g_lbl,
+                "true_class": str(class_names[g_lbl]),
+                "sat_pred_label": s_lbl,
+                "sat_pred_class": str(class_names[s_lbl]),
+                "sat_pred_prob": float(sat_conf[p]),
+                "sat_true_prob": float(sat_true_prob[p]),
+                "web_pred_label": w_lbl,
+                "web_pred_class": str(class_names[w_lbl]),
+                "web_pred_prob": float(web_conf[p]),
+                "web_correct": bool(web_dogru[p]),
+            }
+        )
+    top5_df = pd.DataFrame(top5_satirlar, columns=FAILURE_TOP5_COLUMNS)
+
+    # 2) Anlaşmazlık grupları: her gruptan yanılan modelin tahmin olasılığı en yüksek ilk 3 örnek
+    sw_konumlar = sorted(
+        np.flatnonzero((~sat_dogru) & web_dogru).tolist(),
+        key=lambda p: (-float(sat_conf[p]), int(test_idx[p])),
+    )[: int(disagreement_k)]
+    ws_konumlar = sorted(
+        np.flatnonzero(sat_dogru & (~web_dogru)).tolist(),
+        key=lambda p: (-float(web_conf[p]), int(test_idx[p])),
+    )[: int(disagreement_k)]
+
+    karsilastirma_satirlari: list[dict[str, Any]] = []
+    for grup_adi, grup_toplam, secili_konumlar in [
+        ("sat_wrong_web_right", sayilar["sat_wrong_web_right"], sw_konumlar),
+        ("sat_right_web_wrong", sayilar["sat_right_web_wrong"], ws_konumlar),
+    ]:
+        for g_sira, p in enumerate(secili_konumlar, start=1):
+            kanonik_i = int(test_idx[p])
+            g_lbl = int(y_true[p])
+            s_lbl = int(sat_pred[p])
+            w_lbl = int(web_pred[p])
+            karsilastirma_satirlari.append(
+                {
+                    "group": grup_adi,
+                    "group_total_count": int(grup_toplam),
+                    "both_correct_count": int(sayilar["both_correct"]),
+                    "both_wrong_count": int(sayilar["both_wrong"]),
+                    "rank_in_group": int(g_sira),
+                    "index": kanonik_i,
+                    "filename": str(filenames[kanonik_i]),
+                    "true_label": g_lbl,
+                    "true_class": str(class_names[g_lbl]),
+                    "sat_pred_label": s_lbl,
+                    "sat_pred_class": str(class_names[s_lbl]),
+                    "sat_pred_prob": float(sat_conf[p]),
+                    "web_pred_label": w_lbl,
+                    "web_pred_class": str(class_names[w_lbl]),
+                    "web_pred_prob": float(web_conf[p]),
+                }
+            )
+    compare_df = pd.DataFrame(karsilastirma_satirlari, columns=FAILURE_COMPARE_COLUMNS)
+    return top5_df, compare_df, sayilar
+
+
+def plot_top5_sat_failures(
+    top5_df: pd.DataFrame,
+    rgb_uint8: np.ndarray | None,
+    fig_path: Path,
+    is_kaggle: bool = IS_KAGGLE,
+) -> bool:
+    """DINOv3-SAT'ın en yüksek olasılıklı yanlış tahminlerini 1xN görsel şeridinde çizer."""
+    if _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    if rgb_uint8 is None:
+        if is_kaggle:
+            raise RuntimeError(
+                "Kaggle ortamında başarısızlık görseli için cache/eurosat_rgb_uint8.npy mevcut olmalıdır!"
+            )
+        print(
+            "BİLGİ: RGB görüntü önbelleği yerel diskte bulunmadığı için en yüksek güvenli 5 hata görseli atlandı; "
+            "CSV tablosu üretildi, görsel Kaggle koşusunda çizilecektir."
+        )
+        return False
+
+    n_ornek = len(top5_df)
+    assert n_ornek > 0, "Çizilecek yanlış tahmin bulunamadı."
+    fig, eksenler = plt.subplots(1, n_ornek, figsize=(3.15 * n_ornek, 4.1))
+    if n_ornek == 1:
+        eksenler = [eksenler]
+
+    for i, satir in enumerate(top5_df.to_dict(orient="records")):
+        eksen = eksenler[i]
+        idx_k = int(satir["index"])
+        eksen.imshow(rgb_uint8[idx_k], interpolation="nearest")
+        eksen.set_xticks([])
+        eksen.set_yticks([])
+        sat_yuzde = float(satir["sat_pred_prob"]) * 100.0
+        gercek_yuzde = float(satir["sat_true_prob"]) * 100.0
+        web_durum = "Doğru" if bool(satir["web_correct"]) else "Yanlış"
+        eksen.set_title(
+            f"#{int(satir['rank'])} | {satir['filename']}\n"
+            f"Gerçek: {satir['true_class']} (%{gercek_yuzde:.1f})\n"
+            f"SAT Tahmin: {satir['sat_pred_class']} (%{sat_yuzde:.1f})\n"
+            f"Web: {satir['web_pred_class']} ({web_durum})",
+            fontsize=8.6,
+        )
+
+    fig.suptitle(
+        "E1 Başarısızlık Analizi — DINOv3-SAT En Yüksek Olasılıklı Yanlış Tahminler (LP, Tohum 0)",
+        fontsize=12,
+        y=1.03,
+    )
+    fig.tight_layout()
+    _atomic_save_figure(fig, fig_path)
+    print(f"En yüksek güvenli 5 hata görseli kaydedildi: {fig_path}")
+    return True
+
+
+def plot_sat_vs_web_disagreements(
+    compare_df: pd.DataFrame,
+    rgb_uint8: np.ndarray | None,
+    fig_path: Path,
+    is_kaggle: bool = IS_KAGGLE,
+) -> bool:
+    """SAT yanlış/Web doğru ve SAT doğru/Web yanlış gruplarından 3'er örneği 2x3 ızgarada çizer."""
+    if _is_valid_png(fig_path):
+        print(f"Görsel mevcut, atlandı: {fig_path}")
+        return True
+
+    if rgb_uint8 is None:
+        if is_kaggle:
+            raise RuntimeError(
+                "Kaggle ortamında SAT vs Web anlaşmazlık görseli için cache/eurosat_rgb_uint8.npy mevcut olmalıdır!"
+            )
+        print(
+            "BİLGİ: RGB görüntü önbelleği yerel diskte bulunmadığı için SAT vs Web anlaşmazlık görseli atlandı; "
+            "CSV tablosu üretildi, görsel Kaggle koşusunda çizilecektir."
+        )
+        return False
+
+    gruplar = [
+        ("sat_wrong_web_right", "DINOv3-SAT Yanlış / DINOv3-Web Doğru"),
+        ("sat_right_web_wrong", "DINOv3-SAT Doğru / DINOv3-Web Yanlış"),
+    ]
+    fig, eksenler = plt.subplots(2, 3, figsize=(11.6, 7.6))
+
+    for r_i, (g_kod, g_baslik) in enumerate(gruplar):
+        g_df = compare_df[compare_df["group"] == g_kod].sort_values("rank_in_group")
+        kayitlar = g_df.to_dict(orient="records")
+        g_toplam = int(kayitlar[0]["group_total_count"]) if len(kayitlar) > 0 else 0
+
+        for c_i in range(3):
+            eksen = eksenler[r_i, c_i]
+            if c_i >= len(kayitlar):
+                eksen.axis("off")
+                continue
+            satir = kayitlar[c_i]
+            eksen.imshow(rgb_uint8[int(satir["index"])], interpolation="nearest")
+            eksen.set_xticks([])
+            eksen.set_yticks([])
+            if c_i == 0:
+                eksen.set_ylabel(f"{g_baslik}\n(Toplam: {g_toplam})", fontsize=9.5, fontweight="bold")
+            eksen.set_title(
+                f"{satir['filename']}\n"
+                f"Gerçek: {satir['true_class']}\n"
+                f"SAT: {satir['sat_pred_class']} (%{float(satir['sat_pred_prob']) * 100.0:.1f})\n"
+                f"Web: {satir['web_pred_class']} (%{float(satir['web_pred_prob']) * 100.0:.1f})",
+                fontsize=8.6,
+            )
+
+    fig.suptitle(
+        "E1 Model Anlaşmazlık Örnekleri — Yanılan Modelin Güveni En Yüksek 3'er Örnek (LP, Tohum 0)",
+        fontsize=12,
+        y=1.01,
+    )
+    fig.tight_layout()
+    _atomic_save_figure(fig, fig_path)
+    print(f"SAT vs Web anlaşmazlık görseli kaydedildi: {fig_path}")
+    return True
+
+
+FAILURE_TOP5_DF: pd.DataFrame | None = None
+FAILURE_COMPARE_DF: pd.DataFrame | None = None
+
+if PHASE5_INPUTS_READY and INDEX_DF is not None and RANDOM_TEST_IDX is not None:
+    _top5_hazir = False
+    _comp_hazir = False
+    if FAILURE_TOP5_CSV_PATH.is_file() and FAILURE_COMPARE_CSV_PATH.is_file():
+        _aday_t5 = pd.read_csv(FAILURE_TOP5_CSV_PATH)
+        _aday_cp = pd.read_csv(FAILURE_COMPARE_CSV_PATH)
+        if (
+            list(_aday_t5.columns) == FAILURE_TOP5_COLUMNS
+            and len(_aday_t5) > 0
+            and list(_aday_cp.columns) == FAILURE_COMPARE_COLUMNS
+            and len(_aday_cp) > 0
+        ):
+            FAILURE_TOP5_DF = _aday_t5
+            FAILURE_COMPARE_DF = _aday_cp
+            _top5_hazir = True
+            _comp_hazir = True
+            print(f"Başarısızlık analizi tabloları diskten yüklendi: {FAILURE_TOP5_CSV_PATH}")
+
+    if not (_top5_hazir and _comp_hazir):
+        FAILURE_TOP5_DF, FAILURE_COMPARE_DF, _mutabakat = analyze_e1_seed0_failures(
+            index_df=INDEX_DF,
+            random_test_idx=RANDOM_TEST_IDX,
+            pred_dir=PREDICTIONS_DIR,
+            class_names=CLASS_NAMES,
+        )
+        _atomic_write_csv(FAILURE_TOP5_DF, FAILURE_TOP5_CSV_PATH)
+        _atomic_write_csv(FAILURE_COMPARE_DF, FAILURE_COMPARE_CSV_PATH)
+        print(f"Başarısızlık analizi tabloları üretildi: {FAILURE_TOP5_CSV_PATH}, {FAILURE_COMPARE_CSV_PATH}")
+
+    assert FAILURE_TOP5_DF is not None and FAILURE_COMPARE_DF is not None
+    _ilk_cp = FAILURE_COMPARE_DF.iloc[0]
+    _sw_adet = int(
+        FAILURE_COMPARE_DF[FAILURE_COMPARE_DF["group"] == "sat_wrong_web_right"]["group_total_count"].iloc[0]
+    ) if (FAILURE_COMPARE_DF["group"] == "sat_wrong_web_right").any() else 0
+    _ws_adet = int(
+        FAILURE_COMPARE_DF[FAILURE_COMPARE_DF["group"] == "sat_right_web_wrong"]["group_total_count"].iloc[0]
+    ) if (FAILURE_COMPARE_DF["group"] == "sat_right_web_wrong").any() else 0
+
+    print(
+        "\n=== E1 (LP, Tohum 0) DINOv3-SAT vs. DINOv3-Web Mutabakat Özeti ===\n"
+        f"  İkisi de doğru           : {int(_ilk_cp['both_correct_count'])}\n"
+        f"  SAT yanlış / Web doğru   : {_sw_adet}\n"
+        f"  SAT doğru  / Web yanlış  : {_ws_adet}\n"
+        f"  İkisi de yanlış          : {int(_ilk_cp['both_wrong_count'])}"
+    )
+    print("\n=== DINOv3-SAT En Yüksek Olasılıklı 5 Yanlış Tahmin (E1, LP, Tohum 0) ===")
+    print(FAILURE_TOP5_DF.to_string(index=False))
+
+    plot_top5_sat_failures(FAILURE_TOP5_DF, RGB_UINT8, FAILURE_TOP5_FIG_PATH, is_kaggle=IS_KAGGLE)
+    plot_sat_vs_web_disagreements(FAILURE_COMPARE_DF, RGB_UINT8, FAILURE_COMPARE_FIG_PATH, is_kaggle=IS_KAGGLE)
 
 # %% [markdown]
 # ## 9. Birim testleri
 #
-# Bu bölüm beş katmanlı doğrulama yapar:
-# 1. **Sentetik birim testleri (Grup 1–20):** Dosya veya GPU gerektirmeyen saf veri, bölme, coğrafi bloklama, few-shot, ön işleme, DINOv3 token havuzlama, öznitelik önbellek akışı, ResNet-18 ve Faz 4 dondurulmuş öznitelik sınıflandırıcıları (yalnızca eğitimden standartlaştırma, L-BFGS vs scikit-learn eşdeğerliği, λ/k eşitlik kırma, kNN öz-sorgu ve en yakın komşu eşitlik kırma, coğrafi `excluded` dışlama, grup bazlı atomik resume) testlerini her ortamda `assert` ile doğrular.
+# Bu bölüm altı katmanlı doğrulama yapar:
+# 1. **Sentetik birim testleri (Grup 1–25):** Dosya veya GPU gerektirmeyen saf veri, bölme, coğrafi bloklama, few-shot, ön işleme, DINOv3 token havuzlama, öznitelik önbellek akışı, ResNet-18, Faz 4 sınıflandırıcıları ve Faz 5 analiz fonksiyonları (bootstrap `[0, 0]` ve tekrar üretilebilirlik, vektörel vs. naif bootstrap birebir eşitliği, `H₃` bağımsız `T*` örneklemesi, analitik Haversine mesafesi, Patch-PCA `(14, 14, 3)` şekil ve `[0, 1]` aralığı) testlerini her ortamda `assert` ile doğrular.
 # 2. **Gerçek veri protokol testleri (`PROTOCOL.md` Bölüm 11, madde 1–6):** `splits/` dosyaları mevcutsa veri ve bölme kurallarını gerçek çıktılar üzerinde denetler.
 # 3. **Öznitelik ve model protokol testleri (`PROTOCOL.md` Bölüm 11, madde 7–10):** 7 öznitelik matrisi ve `results/model_checks.json` mevcutsa matris şekillerini, sonluluğu, determinizmi, DINOv3 parametre eşitliğini ve processor normalizasyon eşleşmesini doğrular.
 # 4. **ResNet-18 gerçek çıktı bütünlük testleri:** 25 koşunun tamamı mevcutsa `runs.csv`, `resnet_history.csv`, `predictions/resnet18_*.npy`, `complexity.csv` ve `resnet_ogrenme_egrileri.png` dosyalarını `assert` ile denetler.
-# 5. **Faz 4 E1–E4 gerçek çıktı bütünlük testleri:** 580 koşunun tamamı mevcutsa `runs.csv`, `lp_convergence.csv`, `predictions/*.npy` (LP olasılıkları ve kNN sınıf tahminleri) ve `complexity.csv` 224 px süre sütunlarını `assert` ile denetler.
+# 5. **Faz 4 E1–E4 gerçek çıktı bütünlük testleri:** 580 koşunun tamamı mevcutsa `runs.csv`, `lp_convergence.csv`, `predictions/*.npy` ve `complexity.csv` 224 px süre sütunlarını `assert` ile denetler.
+# 6. **Faz 5 değerlendirme, istatistik ve analiz gerçek çıktı testleri:** `summary.csv` bağımsız hesap eşleşmesi, `predictions/*.npy` → `runs.csv` metrik eşleşmesi, karışıklık matrisi köşegeni ↔ `per_class_recall.csv` eşleşmesi, `bootstrap.csv` / `hypothesis_decisions.csv` şema ve aralık kuralları, mekânsal yakınlık ve başarısızlık tabloları ile üretilen PNG görsellerini `assert` ile denetler.
 
 # %%
 # 9.1 Sentetik veri ve ön işleme birim testleri (GPU ve ham veri olmadan her ortamda çalışır)
@@ -5564,8 +8256,167 @@ def run_synthetic_unit_tests() -> None:
             )
             assert f4_ok_2 is True and lp_cagri_idleri == []
 
+    # 21) Bootstrap özdeş tahmin dizilerinde GA = [0, 0] ve sabit seed tekrar üretilebilirliği (PROTOCOL.md 11)
+    rng_b_test = np.random.default_rng(2026)
+    y_b_ortak = rng_b_test.integers(0, 10, size=60, dtype=np.int64)
+    p_b_ozdes = rng_b_test.integers(0, 10, size=(6, 60), dtype=np.int64)
+    for met_b in ("test_acc", "test_macro_f1"):
+        sifir_sonuc = paired_two_level_bootstrap_vectorized(
+            mode="pair_same_test",
+            metric=met_b,
+            preds_a=p_b_ozdes,
+            y_true_a=y_b_ortak,
+            preds_b=p_b_ozdes.copy(),
+            num_classes=10,
+            n_boot=300,
+            rng_seed=12345,
+            block_size=120,
+            return_distribution=True,
+        )
+        assert sifir_sonuc["observed_diff"] == 0.0
+        assert sifir_sonuc["ci_low"] == 0.0 and sifir_sonuc["ci_high"] == 0.0, (
+            f"Özdeş tahminlerde GA [0, 0] olmalıydı ({met_b}): {[sifir_sonuc['ci_low'], sifir_sonuc['ci_high']]}"
+        )
+        assert sifir_sonuc["ci_contains_zero"] is True and sifir_sonuc["positive_seeds"] == 0
+        assert np.all(sifir_sonuc["boot_stats"] == 0.0)
+
+    p_b_farkli = rng_b_test.integers(0, 10, size=(6, 60), dtype=np.int64)
+    tekrar_1 = paired_two_level_bootstrap_vectorized(
+        mode="pair_same_test",
+        metric="test_acc",
+        preds_a=p_b_ozdes,
+        y_true_a=y_b_ortak,
+        preds_b=p_b_farkli,
+        n_boot=250,
+        rng_seed=12345,
+        block_size=100,
+        return_distribution=True,
+    )
+    tekrar_2 = paired_two_level_bootstrap_vectorized(
+        mode="pair_same_test",
+        metric="test_acc",
+        preds_a=p_b_ozdes,
+        y_true_a=y_b_ortak,
+        preds_b=p_b_farkli,
+        n_boot=250,
+        rng_seed=12345,
+        block_size=100,
+        return_distribution=True,
+    )
+    assert np.array_equal(tekrar_1["boot_stats"], tekrar_2["boot_stats"])
+
+    # 22) Vektörel ve naif bootstrap birebir eşitliği (H1, H2, H3 modları; Acc ve Macro-F1; atol=1e-12)
+    p_ref_a = rng_b_test.integers(0, 10, size=(6, 60), dtype=np.int64)
+    p_ref_b = rng_b_test.integers(0, 10, size=(6, 60), dtype=np.int64)
+    y_b_geo = rng_b_test.integers(0, 10, size=48, dtype=np.int64)
+    p_b_geo = rng_b_test.integers(0, 10, size=(6, 48), dtype=np.int64)
+
+    for met_b in ("test_acc", "test_macro_f1"):
+        for mod_b, ek_kwargs in [
+            ("pair_same_test", {"preds_b": p_b_farkli}),
+            (
+                "diff_of_diffs_same_test",
+                {"preds_b": p_b_farkli, "preds_a_ref": p_ref_a, "preds_b_ref": p_ref_b},
+            ),
+            (
+                "pair_independent_tests",
+                {"preds_b": p_b_geo, "y_true_b": y_b_geo},
+            ),
+        ]:
+            vek = paired_two_level_bootstrap_vectorized(
+                mode=mod_b,
+                metric=met_b,
+                preds_a=p_b_ozdes,
+                y_true_a=y_b_ortak,
+                n_boot=230,
+                rng_seed=12345,
+                block_size=100,
+                return_distribution=True,
+                **ek_kwargs,
+            )
+            naif = paired_two_level_bootstrap_naive(
+                mode=mod_b,
+                metric=met_b,
+                preds_a=p_b_ozdes,
+                y_true_a=y_b_ortak,
+                n_boot=230,
+                rng_seed=12345,
+                block_size=100,
+                return_distribution=True,
+                **ek_kwargs,
+            )
+            assert np.allclose(vek["boot_stats"], naif["boot_stats"], atol=1e-12, rtol=0.0), (
+                f"Vektörel vs naif bootstrap uyuşmazlığı ({mod_b}, {met_b}): "
+                f"maks fark={np.max(np.abs(vek['boot_stats'] - naif['boot_stats'])):.3e}"
+            )
+            assert abs(vek["ci_low"] - naif["ci_low"]) <= 1e-12
+            assert abs(vek["ci_high"] - naif["ci_high"]) <= 1e-12
+            assert abs(vek["observed_diff"] - naif["observed_diff"]) <= 1e-12
+
+    # 23) H3 modunda iki test kümesi için T*'nin bağımsız örneklendiğinin doğrulanması
+    bloklar_h3 = list(
+        _iter_bootstrap_index_blocks(
+            n_seeds=6,
+            n_test_a=60,
+            n_test_b=60,
+            independent_tests=True,
+            n_boot=100,
+            rng_seed=12345,
+            block_size=100,
+        )
+    )
+    _, _, _, t_a_h3, t_b_h3 = bloklar_h3[0]
+    assert t_b_h3 is not None and not np.array_equal(t_a_h3, t_b_h3), (
+        "H3 modunda T*_a ve T*_b bağımsız örneklenmedi!"
+    )
+    h3_bagimsiz_ozdes = paired_two_level_bootstrap_vectorized(
+        mode="pair_independent_tests",
+        metric="test_acc",
+        preds_a=p_b_ozdes,
+        y_true_a=y_b_ortak,
+        preds_b=p_b_ozdes.copy(),
+        y_true_b=y_b_ortak.copy(),
+        n_boot=200,
+        rng_seed=12345,
+        block_size=100,
+        return_distribution=True,
+    )
+    assert float(np.std(h3_bagimsiz_ozdes["boot_stats"])) > 0.0, (
+        "H3 bağımsız T* örneklemesinde özdeş diziler arasında bootstrap varyansı sıfır çıktı!"
+    )
+
+    # 24) Haversine mesafesi analitik doğrulama testi
+    d_sifir = haversine_distance_matrix_km(
+        np.array([39.92]), np.array([32.85]), np.array([39.92]), np.array([32.85])
+    )
+    assert abs(float(d_sifir[0, 0])) <= 1e-12
+    d_ekvator_1deg = haversine_distance_matrix_km(
+        np.array([0.0]), np.array([0.0]), np.array([0.0]), np.array([1.0]), radius_km=EARTH_RADIUS_KM
+    )
+    beklenen_1deg_km = EARTH_RADIUS_KM * (math.pi / 180.0)
+    assert abs(float(d_ekvator_1deg[0, 0]) - beklenen_1deg_km) <= 1e-9
+    d_kutup = haversine_distance_matrix_km(
+        np.array([0.0]), np.array([25.0]), np.array([90.0]), np.array([25.0]), radius_km=EARTH_RADIUS_KM
+    )
+    beklenen_ceyrek_kure = EARTH_RADIUS_KM * (math.pi * 0.5)
+    assert abs(float(d_kutup[0, 0]) - beklenen_ceyrek_kure) <= 1e-9
+
+    # 25) Patch-PCA saf fonksiyon şekil (14, 14, 3) ve [0, 1] aralık kontrolü (224 / 16 = 14)
+    sentetik_patch = rng_b_test.normal(size=(196, 1024)).astype(np.float32)
+    pca_rgb = compute_patch_pca_rgb_map(sentetik_patch, grid_size=14)
+    assert pca_rgb.shape == (14, 14, 3) and pca_rgb.dtype == np.float32
+    assert bool(np.isfinite(pca_rgb).all())
+    assert float(pca_rgb.min()) >= 0.0 and float(pca_rgb.max()) <= 1.0
+    for k_c in range(3):
+        assert abs(float(pca_rgb[:, :, k_c].min()) - 0.0) <= 1e-6
+        assert abs(float(pca_rgb[:, :, k_c].max()) - 1.0) <= 1e-6
+
+    sabit_patch = np.ones((196, 32), dtype=np.float32) * 3.5
+    pca_sabit = compute_patch_pca_rgb_map(sabit_patch, grid_size=14)
+    assert pca_sabit.shape == (14, 14, 3) and np.all(pca_sabit == 0.0)
+
     print(
-        "BAŞARILI: Tüm sentetik birim testleri (20/20 grup: veri + ön işleme + ResNet-18 + LP/kNN + resume) hatasız geçti."
+        "BAŞARILI: Tüm sentetik birim testleri (25/25 grup: veri + ön işleme + ResNet-18 + LP/kNN + Faz 5 istatistik/analiz) hatasız geçti."
     )
 
 
@@ -5924,6 +8775,201 @@ else:
     print(
         "BİLGİ: Faz 4 580 koşu çıktıları yerel diskte henüz üretilmediği için "
         "gerçek Faz 4 çıktı testleri atlandı; Kaggle koşusunda otomatik çalışacaktır."
+    )
+
+
+def run_phase5_real_output_tests(
+    runs_csv_path: Path,
+    summary_csv_path: Path,
+    recall_csv_path: Path,
+    bootstrap_csv_path: Path,
+    decisions_csv_path: Path,
+    spatial_csv_path: Path,
+    failure_top5_csv_path: Path,
+    failure_compare_csv_path: Path,
+    pred_dir: Path,
+    index_df: pd.DataFrame,
+    random_test_idx: np.ndarray,
+    geo_test_info: Mapping[str, Any],
+    cm_dict: Mapping[str, np.ndarray] | None,
+    is_kaggle: bool = IS_KAGGLE,
+) -> None:
+    """
+    Faz 5 tarafından üretilen gerçek CSV ve PNG çıktılarının protokol şemalarını, runs.csv ve
+    predictions/*.npy ile tutarlılığını ve matematiksel değişmezlerini assert ile denetler.
+    """
+    runs_df = pd.read_csv(runs_csv_path, dtype={"run_id": str, "shots": str})
+    sum_df = pd.read_csv(summary_csv_path, dtype={"shots": str})
+    rec_df = pd.read_csv(recall_csv_path)
+    boot_df = pd.read_csv(bootstrap_csv_path, dtype={"shots": str, "decision": str})
+    boot_df["decision"] = boot_df["decision"].fillna("").astype(str)
+    dec_df = pd.read_csv(decisions_csv_path, dtype={"decision": str})
+    dec_df["decision"] = dec_df["decision"].fillna("").astype(str)
+    spat_df = pd.read_csv(spatial_csv_path)
+    top5_df = pd.read_csv(failure_top5_csv_path)
+    comp_df = pd.read_csv(failure_compare_csv_path)
+
+    # 1) summary.csv bağımsız yeniden hesaplama doğrulaması (63 koşul, toplam 605 koşu)
+    assert list(sum_df.columns) == SUMMARY_COLUMNS and len(sum_df) == EXPECTED_SUMMARY_ROW_COUNT
+    assert int(sum_df["n_runs"].sum()) == EXPECTED_TOTAL_RUN_COUNT
+    for satir in sum_df.to_dict(orient="records"):
+        alt = runs_df[
+            (runs_df["split"] == satir["split"])
+            & (runs_df["resolution"].astype(int) == int(satir["resolution"]))
+            & (runs_df["shots"].astype(str) == str(satir["shots"]))
+            & (runs_df["model"] == satir["model"])
+            & (runs_df["classifier"] == satir["classifier"])
+        ]
+        assert len(alt) == int(satir["n_runs"])
+        bek_acc_ort = float(alt["test_acc"].mean())
+        bek_acc_std = float(np.std(alt["test_acc"].to_numpy(dtype=np.float64), ddof=1))
+        bek_f1_ort = float(alt["test_macro_f1"].mean())
+        bek_f1_std = float(np.std(alt["test_macro_f1"].to_numpy(dtype=np.float64), ddof=1))
+        assert abs(float(satir["test_acc_mean"]) - bek_acc_ort) <= 1e-10
+        assert abs(float(satir["test_acc_std"]) - bek_acc_std) <= 1e-10
+        assert abs(float(satir["test_macro_f1_mean"]) - bek_f1_ort) <= 1e-10
+        assert abs(float(satir["test_macro_f1_std"]) - bek_f1_std) <= 1e-10
+
+    # 2) Tahmin dosyalarından yeniden hesaplanan doğruluk ve Macro-F1'in runs.csv ile eşleşmesi
+    all_labels = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+    y_rand = all_labels[np.asarray(random_test_idx, dtype=np.int64)]
+    y_geo = all_labels[np.asarray(geo_test_info["test"], dtype=np.int64)]
+
+    ornek_kosular = [
+        "dinov3_sat_r224_random_kall_lp_s0",
+        "dinov3_sat_r224_random_kall_knn_s3",
+        "dinov3_web_r224_random_k1_lp_s7",
+        "dinov3_web_r64_random_kall_lp_s2",
+        "clip_r224_geo_kall_lp_s0",
+        "clip_r224_geo_k10_knn_s5",
+        "resnet18_r224_random_kall_finetune_s0",
+        "resnet18_r224_random_k5_finetune_s4",
+    ]
+    runs_by_id = {str(r["run_id"]): r for r in runs_df.to_dict(orient="records")}
+    for rid in ornek_kosular:
+        kayit = runs_by_id[rid]
+        bolme = str(kayit["split"])
+        y_hedef = y_rand if bolme == "random" else y_geo
+        tahmin_1d = load_run_class_predictions(
+            run_id=rid,
+            classifier=str(kayit["classifier"]),
+            pred_dir=pred_dir,
+            expected_n_test=len(y_hedef),
+            num_classes=len(CLASS_NAMES),
+        )
+        hesap_acc = float(np.mean(tahmin_1d == y_hedef))
+        hesap_f1 = float(f1_score(y_hedef, tahmin_1d, average="macro"))
+        assert abs(hesap_acc - float(kayit["test_acc"])) <= 1e-6, f"{rid} test_acc uyuşmazlığı!"
+        assert abs(hesap_f1 - float(kayit["test_macro_f1"])) <= 1e-6, f"{rid} test_macro_f1 uyuşmazlığı!"
+
+    # 3) Karışıklık matrisi köşegeni ile per_class_recall.csv recall_mean birebir eşleşmesi
+    assert list(rec_df.columns) == PER_CLASS_RECALL_COLUMNS and len(rec_df) == 4 * len(CLASS_NAMES)
+    etkin_cm = (
+        cm_dict
+        if cm_dict is not None
+        else compute_e1_mean_normalized_confusion_matrices(index_df, random_test_idx, pred_dir)
+    )
+    for m_adi in ("dinov3_sat", "dinov3_web", "clip", "resnet18"):
+        mat = etkin_cm[m_adi]
+        assert mat.shape == (len(CLASS_NAMES), len(CLASS_NAMES))
+        assert np.allclose(mat.sum(axis=1), 1.0, atol=1e-12), f"{m_adi} karışıklık matrisi satır toplamı 1 değil!"
+        m_rec = rec_df[rec_df["model"] == m_adi].sort_values("label")["recall_mean"].to_numpy(dtype=np.float64)
+        assert np.allclose(np.diag(mat), m_rec, atol=1e-12), (
+            f"{m_adi} karışıklık matrisi köşegeni per_class_recall.csv ile eşleşmiyor!"
+        )
+
+    # 4) bootstrap.csv ve hypothesis_decisions.csv doğrulaması
+    assert list(boot_df.columns) == BOOTSTRAP_COLUMNS and len(boot_df) == EXPECTED_BOOTSTRAP_ROW_COUNT
+    assert "resnet18" not in set(boot_df["model_a"]).union(set(boot_df["model_b"]))
+    assert bool((boot_df["ci_low"] <= boot_df["ci_high"] + 1e-12).all())
+    for satir in boot_df.to_dict(orient="records"):
+        sifir_icinde = bool(float(satir["ci_low"]) <= 0.0 <= float(satir["ci_high"]))
+        assert bool(satir["ci_contains_zero"]) == sifir_icinde
+        if str(satir["category"]) == "kesifsel":
+            assert str(satir["decision"]) == ""
+        else:
+            assert str(satir["decision"]) in {"destekleniyor", "desteklenmiyor", "ters yönde anlamlı"}
+
+    assert list(dec_df.columns) == HYPOTHESIS_DECISIONS_COLUMNS and len(dec_df) == 5
+    assert dec_df["hypothesis"].tolist() == ["H1", "H2", "H3-SAT", "H3-Web", "H3-CLIP"]
+
+    # 5) Mekânsal yakınlık ve başarısızlık tabloları doğrulaması
+    assert list(spat_df.columns) == SPATIAL_DIST_COLUMNS and len(spat_df) == 2
+    for satir in spat_df.to_dict(orient="records"):
+        assert 0.0 <= float(satir["min_km"]) <= float(satir["p25_km"]) <= float(satir["median_km"]) <= float(satir["p75_km"]) <= float(satir["max_km"])
+        assert 0.0 <= float(satir["lt_1km_ratio"]) <= 1.0
+
+    assert list(top5_df.columns) == FAILURE_TOP5_COLUMNS and len(top5_df) == 5
+    assert bool((top5_df["true_label"] != top5_df["sat_pred_label"]).all())
+    top5_olasilik = top5_df["sat_pred_prob"].to_numpy(dtype=np.float64)
+    assert bool(np.all(np.diff(top5_olasilik) <= 1e-12)), "Top-5 yanlış tahminler olasılığa göre azalan sırada değil!"
+
+    assert list(comp_df.columns) == FAILURE_COMPARE_COLUMNS and len(comp_df) > 0
+    for g_kod, yanilan_sutun in [("sat_wrong_web_right", "sat_pred_prob"), ("sat_right_web_wrong", "web_pred_prob")]:
+        g_alt = comp_df[comp_df["group"] == g_kod].sort_values("rank_in_group")
+        assert len(g_alt) <= 3
+        if g_kod == "sat_wrong_web_right":
+            assert bool((g_alt["sat_pred_label"] != g_alt["true_label"]).all())
+            assert bool((g_alt["web_pred_label"] == g_alt["true_label"]).all())
+        else:
+            assert bool((g_alt["sat_pred_label"] == g_alt["true_label"]).all())
+            assert bool((g_alt["web_pred_label"] != g_alt["true_label"]).all())
+        if len(g_alt) > 1:
+            assert bool(np.all(np.diff(g_alt[yanilan_sutun].to_numpy(dtype=np.float64)) <= 1e-12))
+
+    # 6) Görsel dosyalarının geçerlilik kontrolü
+    her_yerde_beklenen_gorseller = [
+        FEWSHOT_FIG_PATH,
+        SAT_WEB_DELTA_FIG_PATH,
+        CONFUSION_FIG_PATH,
+        RESOLUTION_FIG_PATH,
+        SPLIT_COMP_FIG_PATH,
+        SPATIAL_DIST_FIG_PATH,
+    ]
+    for g_yol in her_yerde_beklenen_gorseller:
+        assert _is_valid_png(g_yol), f"Beklenen Faz 5 görseli eksik veya geçersiz: {g_yol}"
+
+    kaggle_ek_gorseller = [
+        TSNE_FIG_PATH,
+        PATCH_PCA_FIG_PATH,
+        FAILURE_TOP5_FIG_PATH,
+        FAILURE_COMPARE_FIG_PATH,
+    ]
+    for g_yol in kaggle_ek_gorseller:
+        if is_kaggle or g_yol.is_file():
+            assert _is_valid_png(g_yol), f"Faz 5 görseli eksik veya geçersiz: {g_yol}"
+
+    print("BAŞARILI: Gerçek Faz 5 değerlendirme, bootstrap, ablasyon ve başarısızlık çıktıları doğrulandı.")
+
+
+if (
+    PHASE5_INPUTS_READY
+    and SUMMARY_CSV_PATH.is_file()
+    and BOOTSTRAP_CSV_PATH.is_file()
+    and INDEX_DF is not None
+    and RANDOM_TEST_IDX is not None
+    and GEO_TEST_INFO is not None
+):
+    run_phase5_real_output_tests(
+        runs_csv_path=RUNS_CSV_PATH,
+        summary_csv_path=SUMMARY_CSV_PATH,
+        recall_csv_path=PER_CLASS_RECALL_CSV_PATH,
+        bootstrap_csv_path=BOOTSTRAP_CSV_PATH,
+        decisions_csv_path=HYPOTHESIS_DECISIONS_CSV_PATH,
+        spatial_csv_path=SPATIAL_DIST_CSV_PATH,
+        failure_top5_csv_path=FAILURE_TOP5_CSV_PATH,
+        failure_compare_csv_path=FAILURE_COMPARE_CSV_PATH,
+        pred_dir=PREDICTIONS_DIR,
+        index_df=INDEX_DF,
+        random_test_idx=RANDOM_TEST_IDX,
+        geo_test_info=GEO_TEST_INFO,
+        cm_dict=E1_CONFUSION_MATRICES,
+        is_kaggle=IS_KAGGLE,
+    )
+else:
+    print(
+        "BİLGİ: Faz 5 gerçek veri çıktıları yerel diskte hazır olmadığı için "
+        "Faz 5 gerçek çıktı testleri atlandı."
     )
 
 # %% [markdown]

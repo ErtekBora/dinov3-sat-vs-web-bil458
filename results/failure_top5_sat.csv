@@ -1,0 +1,6 @@
+rank,index,filename,true_label,true_class,sat_pred_label,sat_pred_class,sat_pred_prob,sat_true_prob,web_pred_label,web_pred_class,web_pred_prob,web_correct
+1,784,AnnualCrop_785.jpg,0,AnnualCrop,5,Pasture,0.999992847442627,7.108611043804558e-06,5,Pasture,0.9465964436531067,False
+2,15613,Pasture_1614.jpg,5,Pasture,2,HerbaceousVegetation,0.9996540546417236,0.0003457313869148493,2,HerbaceousVegetation,0.9999433755874634,False
+3,16415,PermanentCrop_416.jpg,6,PermanentCrop,3,Highway,0.9991264939308167,0.0008706955122761428,3,Highway,0.9991397857666016,False
+4,8106,HerbaceousVegetation_2107.jpg,2,HerbaceousVegetation,1,Forest,0.9990276098251343,0.000790567952208221,1,Forest,0.9671100378036499,False
+5,9797,Highway_798.jpg,3,Highway,6,PermanentCrop,0.9987938404083252,0.0002706205996219069,3,Highway,0.5940160751342773,True

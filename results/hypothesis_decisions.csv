@@ -1,0 +1,6 @@
+hypothesis,comparison_id,condition,metric,n_seeds,n_test_a,n_test_b,observed_diff,ci_low,ci_high,ci_contains_zero,positive_seeds,decision
+H1,H1_sat_vs_web_r224_random_kall_lp_test_acc,"E1: random, 224 px, shots=all, LP (DINOv3-SAT - DINOv3-Web)",test_acc,10,4050,4050,-0.00019753086419752597,-0.0045925925925925926,0.004271604938271605,True,5,desteklenmiyor
+H2,H2_delta_k1_minus_kall_r224_random_lp_test_acc,"E2: random, 224 px, LP ([SAT - Web]_{K=1} - [SAT - Web]_{all})",test_acc,10,4050,4050,-0.11553086419753086,-0.1614567901234568,-0.0717524691358025,False,0,ters yönde anlamlı
+H3-SAT,H3_random_vs_geo_dinov3_sat_r224_kall_lp_test_acc,"E4: 224 px, shots=all, LP, DINOv3-SAT (random - geo)",test_acc,10,4050,4061,0.012279612453297107,0.0039928731900249325,0.021230201008691548,False,10,destekleniyor
+H3-Web,H3_random_vs_geo_dinov3_web_r224_kall_lp_test_acc,"E4: 224 px, shots=all, LP, DINOv3-Web (random - geo)",test_acc,10,4050,4061,0.009423708202990788,0.0018349986775744191,0.01744717776136147,False,10,destekleniyor
+H3-CLIP,H3_random_vs_geo_clip_r224_kall_lp_test_acc,"E4: 224 px, shots=all, LP, CLIP ViT-L/14 (random - geo)",test_acc,10,4050,4061,0.017392073350540084,0.008895047136112548,0.02636102294940428,False,10,destekleniyor

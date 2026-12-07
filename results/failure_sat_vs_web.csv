@@ -1,0 +1,7 @@
+group,group_total_count,both_correct_count,both_wrong_count,rank_in_group,index,filename,true_label,true_class,sat_pred_label,sat_pred_class,sat_pred_prob,web_pred_label,web_pred_class,web_pred_prob
+sat_wrong_web_right,52,3913,32,1,9797,Highway_798.jpg,3,Highway,6,PermanentCrop,0.9987938404083252,3,Highway,0.5940160751342773
+sat_wrong_web_right,52,3913,32,2,11030,Highway_2031.jpg,3,Highway,7,Residential,0.9973433613777161,3,Highway,0.904620349407196
+sat_wrong_web_right,52,3913,32,3,22462,River_963.jpg,8,River,3,Highway,0.9970260262489319,8,River,0.9959248304367065
+sat_right_web_wrong,53,3913,32,1,23780,River_2281.jpg,8,River,8,River,0.6074384450912476,3,Highway,0.9998356103897095
+sat_right_web_wrong,53,3913,32,2,15583,Pasture_1584.jpg,5,Pasture,5,Pasture,0.9981759786605835,6,PermanentCrop,0.9994152784347534
+sat_right_web_wrong,53,3913,32,3,16535,PermanentCrop_536.jpg,6,PermanentCrop,6,PermanentCrop,0.5345984101295471,2,HerbaceousVegetation,0.9988667964935303

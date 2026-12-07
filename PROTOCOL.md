@@ -3,7 +3,7 @@
 **Proje:** Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-**Sürüm:** v1.6 (6 Aralık 2026)
+**Sürüm:** v1.7 (7 Aralık 2026)
 
 > Bu belge, kod yazılmadan önce sabitlenen bütün deney kararlarını içerir ve kodun tek doğruluk kaynağıdır. Deneyler başladıktan sonra bir karar değişirse, değişiklik en alttaki **Değişiklik Günlüğü**ne tarihiyle ve gerekçesiyle yazılır. **Test sonuçlarına bakarak karar değiştirmek yasaktır.**
 
@@ -250,11 +250,19 @@ GA_%95 = percentile(istatistik, [2.5, 97.5])
 ```
 - **Eşleştirme:** Aynı `S*` ve `T*`, karşılaştırılan iki koşul için birlikte kullanılır.
 - **Karar:** %95 güven aralığı sıfırı içermiyorsa fark anlamlı kabul edilir. Ayrıca farkın kaç seed'de pozitif olduğu raporlanır.
+- **Uygulama ayrıntısı (v1.7):**
+  - **RNG kuralı (Seçenek C1) ve blok bazlı çekim sırası:** Her karşılaştırma kendi bağımsız `rng = np.random.default_rng(12345)` akışıyla başlar (tabloya keşifsel satır eklenmesi veya satır sırası diğer karşılaştırmaların güven aralıklarını etkilemez). `B = 10000` tekrar `1000`'lik bloklar halinde (`10` blok; genel `B` için blok boyutu `min(1000, kalan)`) işlenir. Her blokta sırasıyla `S_idx = rng.integers(0, S, size=(blok_B, S))`, hemen ardından `T_idx = rng.integers(0, N, size=(blok_B, N))` çekilir; `H₃` (`random − geo`) karşılaştırmalarında `T_idx_random`'dan hemen sonra bağımsız olarak `T_idx_geo = rng.integers(0, N_geo, size=(blok_B, N_geo))` çekilir. Bu çekim sırası yukarıdaki sözde koddaki "her `b`'de önce `S*`, sonra `T*`" sırasından teknik olarak farklıdır ancak istatistiksel olarak tam eşdeğerdir; doğrulama testindeki naif referans döngüsü de aynı blok çekim kuralıyla üretilen indeksleri kullanır.
+  - **Vektörel hesaplama:** Döngü içinde dizi kopyalamak yerine `S_idx` ve `T_idx` satırlarından örneklem çokluk/ağırlık matrisleri (`np.bincount`) oluşturulur. `Accuracy` doğruluk gösterge matrisiyle BLAS matris çarpımı üzerinden hesaplanır. `Macro-F1` için her `(seed, sınıf)` çiftinde `2·TP + FP + FN = Pred + True` özdeşliği kullanılarak sınıf bazlı `True`, `Pred` ve `TP` gösterge matrisleri ağırlık matrisiyle çarpılır ve yalnızca o tekrarda aktif olan sınıflar (`Pred + True > 0`) üzerinden ortalanır (`sklearn.metrics.f1_score(average="macro")` ile birebir aynı sonuç).
+  - **ResNet-18 kapsamı:** ResNet-18 (`5` seed, ince ayar) §13.6 uyarınca yalnızca betimsel referanstır; bootstrap ve hipotez testlerine dahil edilmez.
 
 ### 8.3 Hipotez testleri
 - **H₁:** İstatistik = Acc(SAT) − Acc(Web); E1, LP. (kNN ve Macro-F1 için de raporlanır.)
 - **H₂:** İstatistik = [Acc(SAT) − Acc(Web)]_{K=1} − [Acc(SAT) − Acc(Web)]_{tümü}; E2, LP. Her bootstrap adımında aynı `S*` ve `T*` iki etiket düzeyinde de kullanılır. Ayrıca bütün K düzeylerinde Δ ve güven aralığı raporlanır.
 - **H₃:** Her model için Acc(rastgele) − Acc(coğrafi); E4, tam veri, LP. İki bölmenin test setleri farklı olduğu için `T*` her test seti için **bağımsız** örneklenir; `S*` ortaktır. Dağılım farkının etkisini görmek için Macro-F1 de raporlanır.
+- Birincil hipotez testlerinin (`H₁`, `H₂`, `H₃-SAT`, `H₃-Web`, `H₃-CLIP`) karar özeti hem konsola yazdırılır hem `results/hypothesis_decisions.csv` dosyasına kaydedilir (`"destekleniyor"` / `"desteklenmiyor"` / `"ters yönde anlamlı"`). Kod hiçbir yerde beklenen yönü varsaymaz.
+
+### 8.4 Betimsel ek analiz (hipotez kararını etkilemez)
+`splits/geo_coords.csv` koordinatları kullanılarak rastgele bölme (`seed 0`) ve coğrafi bölme (`seed 0`) için her test görüntüsünün o bölmenin `eğitim ∪ doğrulama` kümesindeki en yakın görüntüye küresel büyük daire (Haversine, ortalama Dünya yarıçapı `R = 6371.0 km`) mesafesi hesaplanır (`matched == True` olan görüntüler üzerinde). Her iki bölme için `%25` çeyreklik, `medyan`, `%75` çeyreklik, `min`, `maks` ve kesin eşitsizlikle `< 1,0 km` (`mesafe_km < 1.0`) yakın komşu oranı `results/spatial_nearest_distance_summary.csv` tablosuna ve `figures/mekansal_yakinlik_dagilimi.png` (histogram + ECDF) görseline kaydedilir. Bu analiz `H₃` bulgusunun mekânsal sızıntı bağlamında yorumlanması içindir; hipotez kararını etkilemez.
 
 ---
 
@@ -262,15 +270,17 @@ GA_%95 = percentile(istatistik, [2.5, 97.5])
 
 | Analiz | Tanım |
 |---|---|
-| Few-shot eğrisi | x: K (log eksen, "tümü" ayrı nokta), y: test doğruluğu; her model bir çizgi, ±1 std bandı; LP ve kNN ayrı paneller |
-| SAT − Web farkı | K'ya göre Δ ve %95 GA (hata çubukları) |
-| Çözünürlük grafiği | x: çözünürlük, y: doğruluk; SAT ve Web; K = 10 ve tümü ayrı paneller |
-| Bölme karşılaştırması | Model başına rastgele ve coğrafi doğruluk, ±1 std |
-| Karışıklık matrisleri | E1, LP, 10 seed ortalaması, satır bazında normalize; SAT, Web, CLIP, ResNet-18 |
-| Öznitelik uzayı | t-SNE (`perplexity=30`, `init="pca"`, `random_state=0`), L2-normalize öznitelikler, test setinden sınıf başına ilk 200 görüntü (kanonik sıraya göre); SAT ve Web yan yana |
-| Patch-PCA haritaları | 224 px, test setinde her sınıfın kanonik sıradaki ilk görüntüsü (10 görüntü); her görüntü için patch token'larında (CLS ve register hariç) PCA, ilk 3 bileşen her biri min–max ölçeklenerek RGB; SAT ve Web yan yana |
+| Few-shot eğrisi | x: K (`1, 5, 10, 100` log eksende çizgiyle; `"Tümü"` dikey kesikli ayırıcının sağında bağımsız nokta + hata çubuğu), y: test doğruluğu (%); her model bir çizgi, ±1 std bandı; LP ve kNN ayrı paneller; her iki panelde ResNet-18 kesikli referans çizgisi |
+| SAT − Web farkı | K'ya göre (`1, 5, 10, 100` log eksende çizgiyle; `"Tümü"` dikey kesikli ayırıcının sağında bağımsız nokta) Δ (%) ve %95 GA hata çubukları (LP ve kNN), `y = 0` çizgisiyle |
+| Çözünürlük grafiği | x: çözünürlük (`64 / 128 / 224`), y: doğruluk (%); SAT ve Web; `2 × 2` panel (`LP / kNN` × `K = 10 / Tümü`) |
+| Bölme karşılaştırması | Model başına rastgele ve coğrafi doğruluk (%), ±1 std (`LP` ve `kNN` panelleri, `K = Tümü, 224 px`) |
+| Karışıklık matrisleri | E1, `SAT / Web / CLIP` (LP, 10 seed) ve `ResNet-18` (ince ayar, 5 seed); her seed için satır bazında normalize edilip seed'ler üzerinden aritmetik ortalaması alınır (%) |
+| Öznitelik uzayı | t-SNE (`perplexity=30`, `init="pca"`, `random_state=0`), `224 px` L2-normalize öznitelikler, `splits/random_test.json` içinden sınıf başına kanonik sıradaki ilk 200 görüntü (`2.000` görüntü); SAT ve Web yan yana |
+| Patch-PCA haritaları | `224 px`, `splits/random_test.json` içinden her sınıfın kanonik sıradaki ilk görüntüsü (`10` görüntü); görüntü başına ve model başına bağımsız `PCA(n_components=3, svd_solver="full")` (CLS ve register hariç `196 × 1024` patch token), ilk 3 bileşen o görüntünün 196 yaması içinde ayrı ayrı `[0, 1]` min–max ölçeklenerek `(14, 14, 3)` RGB (`interpolation="nearest"` ile çizim); her satırda Orijinal, SAT, Web |
 | ResNet-18 öğrenme eğrileri | Epoch → eğitim ve doğrulama kaybı, 5 seed ortalaması ±1 std |
-| Başarısızlık analizi | E1, LP, **seed 0**, DINOv3-SAT: yanlış sınıflandırılan test görüntüleri içinde **tahmin olasılığı en yüksek 5 görüntü** (görüntü, gerçek sınıf, tahmin, olasılık); ayrıca SAT'ın yanılıp Web'in doğru bildiği ve tersi durumların sayısı ve 3'er örneği |
+| Başarısızlık analizi | E1, LP, **seed 0**, DINOv3-SAT: yanlış sınıflandırılan test görüntüleri içinde **tahmin olasılığı en yüksek 5 görüntü** (eşitlikte küçük kanonik indeks); ayrıca `SAT yanlış / Web doğru` ve `SAT doğru / Web yanlış` sayıları ile her gruptan **yanılan modelin tahmin olasılığı en yüksek 3 örnek** (eşitlikte küçük kanonik indeks; 3'ten az varsa tümü) |
+
+**Görsel standartları (v1.7):** Bütün grafik başlıkları ve eksen etiketleri Türkçe yazılır. Doğruluk, fark ve normalize karışıklık matrisi değerleri grafiklerde **yüzde (`0–100` veya yüzde puan)** ölçeğinde çizilir ve eksen etiketinde `(%)` belirtilir; `results/*.csv` dosyaları `[0, 1]` oran ölçeğinde kalır. Bütün grafiklerde sabit model gösterim adları (`"DINOv3-SAT"`, `"DINOv3-Web"`, `"CLIP ViT-L/14"`, `"ResNet-18 (ince ayar)"`), renk körü dostu sabit Okabe–Ito paleti ve `ResNet-18 (ince ayar)` için kesikli çizgi (`"--"`) kullanılır.
 
 ---
 
@@ -331,14 +341,29 @@ results/
   runs.csv
   lp_convergence.csv                # run_id, lambda, val_acc, n_iter, func_evals, final_loss, converged, selected
   model_checks.json
-  summary.csv
-  bootstrap.csv
+  summary.csv                       # split, resolution, shots, model, classifier, n_runs, val_acc_mean, val_acc_std, test_acc_mean, test_acc_std, test_macro_f1_mean, test_macro_f1_std
+  per_class_recall.csv              # model, classifier, n_seeds, label, class_name, n_test_class, recall_mean, recall_std
+  bootstrap.csv                     # comparison_id, category, metric, split, resolution, shots, classifier, model_a, model_b, n_seeds, n_test_a, n_test_b, n_boot, rng_seed, observed_diff, ci_low, ci_high, ci_contains_zero, positive_seeds, decision
+  hypothesis_decisions.csv          # hypothesis, comparison_id, condition, metric, n_seeds, n_test_a, n_test_b, observed_diff, ci_low, ci_high, ci_contains_zero, positive_seeds, decision
+  spatial_nearest_distance_summary.csv # split, seed, n_test, n_trainval, min_km, p25_km, median_km, p75_km, mean_km, max_km, lt_1km_count, lt_1km_ratio
+  failure_top5_sat.csv              # rank, index, filename, true_label, true_class, sat_pred_label, sat_pred_class, sat_pred_prob, sat_true_prob, web_pred_label, web_pred_class, web_pred_prob, web_correct
+  failure_sat_vs_web.csv            # group, group_total_count, both_correct_count, both_wrong_count, rank_in_group, index, filename, true_label, true_class, sat_pred_label, sat_pred_class, sat_pred_prob, web_pred_label, web_pred_class, web_pred_prob
   complexity.csv
   resnet_history.csv
   predictions/{run_id}.npy          # LP ve ResNet: (N_test, 10) float32 olasılık; kNN: (N_test,) int64 sınıf tahmini (random N_test=4050, geo N_test=4061)
 figures/
   ornek_goruntuler.png
   resnet_ogrenme_egrileri.png
+  fewshot_egrisi.png
+  sat_web_farki.png
+  karisiklik_matrisleri.png
+  tsne_oznitelik_uzayi.png
+  patch_pca_haritalari.png
+  cozunurluk_ablasyonu.png
+  bolme_karsilastirmasi.png
+  mekansal_yakinlik_dagilimi.png
+  basarisizlik_sat_en_yuksek_guvenli_5.png
+  basarisizlik_sat_web_karsilastirma.png
 ```
 
 **`runs.csv` sütunları ve kuralları:**
@@ -392,3 +417,4 @@ Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değ
 | 05.12.2026 | v1.4 | Faz 2 plan soruları üzerine netleştirmeler (deney kararı değişmedi): `complexity.csv` sütun şeması (`total_params` / `trainable_params` ayrımı); çıkarım hızının yalnızca GPU ileri geçişi olarak, asıl çıkarımdan önce ayrı döngüde ölçülmesi; uçtan uca çıkarım süresinin ayrı sütun olması; `results/model_checks.json`; `ciktilar.zip` | Kodlama ajanının Faz 2 planında sorduğu belirsizlikler |
 | 05.12.2026 | v1.5 | Faz 3 plan soruları üzerine netleştirmeler (deney kararı değişmedi): ResNet-18 epoch tarzı batch örnekleme (`drop_last=False`), görüntü başına bağımsız veri artırma, 0. adımda doğrulama olmaması ve eşitlikte erken adım/epoch seçimi, 224 px `uint8` RAM önbelleği ve GPU'da normalizasyon, `CUBLAS_WORKSPACE_CONFIG` konumu; `run_id` biçimi, `runs.csv` sütun kuralları (`experiment`, `hparam`, `feature_dim=512`, `converged=NaN`, oran ölçeği) ve atomik yazma/devam ettirme sırası | Kodlama ajanının Faz 3 planında sorduğu belirsizlikler |
 | 06.12.2026 | v1.6 | Faz 4 plan soruları üzerine netleştirmeler (deney kararı değişmedi): LP standartlaştırmada `ddof=0`, her λ için sıfırdan başlatma, `max_eval` PyTorch varsayılanı, `converged` tanımı ve `lp_convergence.csv`; LP `(N_test, 10)` `float32` ve kNN `(N_test,)` `int64` tahmin biçimleri; E1–E4 `experiment` atama kuralı; `train_time_s`/`infer_time_s` kapsamı ve `complexity.csv` 224 px güncellemesi; grup bazlı atomik yazma sırası | Kodlama ajanının Faz 4 planında sorduğu belirsizlikler |
+| 07.12.2026 | v1.7 | Faz 5 plan soruları üzerine netleştirmeler (deney kararı değişmedi): bootstrap'ta karşılaştırma başına `default_rng(12345)` ve `1000`'lik blok çekim sırası, vektörel `bincount`/Macro-F1 hesabı, ResNet-18'in bootstrap dışı betimsel referans kalması; karışıklık matrisi ortalama tanımı, görüntü/model başına bağımsız Patch-PCA (`nearest` çizim), başarısızlık 3+3 seçim kuralı, grafiklerde `%` ölçeği, sabit Okabe–Ito model renkleri ve `"Tümü"` ayırıcısı; betimsel Haversine mekânsal yakınlık analizi (`R = 6371.0 km`, `< 1 km`); yeni CSV şemaları ve figür adları | Kodlama ajanının Faz 5 planında sorduğu belirsizlikler |
