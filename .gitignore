@@ -227,6 +227,7 @@ cache/
 features/
 ciktilar.zip
 *.npz
+!results/demo/*.npz
 *.pt
 *.pth
 *.safetensors

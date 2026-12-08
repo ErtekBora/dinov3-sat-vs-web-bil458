@@ -3,7 +3,7 @@
 **Proje:** Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-**Sürüm:** v1.7 (7 Aralık 2026)
+**Sürüm:** v1.8 (8 Aralık 2026)
 
 > Bu belge, kod yazılmadan önce sabitlenen bütün deney kararlarını içerir ve kodun tek doğruluk kaynağıdır. Deneyler başladıktan sonra bir karar değişirse, değişiklik en alttaki **Değişiklik Günlüğü**ne tarihiyle ve gerekçesiyle yazılır. **Test sonuçlarına bakarak karar değiştirmek yasaktır.**
 
@@ -279,6 +279,7 @@ GA_%95 = percentile(istatistik, [2.5, 97.5])
 | Patch-PCA haritaları | `224 px`, `splits/random_test.json` içinden her sınıfın kanonik sıradaki ilk görüntüsü (`10` görüntü); görüntü başına ve model başına bağımsız `PCA(n_components=3, svd_solver="full")` (CLS ve register hariç `196 × 1024` patch token), ilk 3 bileşen o görüntünün 196 yaması içinde ayrı ayrı `[0, 1]` min–max ölçeklenerek `(14, 14, 3)` RGB (`interpolation="nearest"` ile çizim); her satırda Orijinal, SAT, Web |
 | ResNet-18 öğrenme eğrileri | Epoch → eğitim ve doğrulama kaybı, 5 seed ortalaması ±1 std |
 | Başarısızlık analizi | E1, LP, **seed 0**, DINOv3-SAT: yanlış sınıflandırılan test görüntüleri içinde **tahmin olasılığı en yüksek 5 görüntü** (eşitlikte küçük kanonik indeks); ayrıca `SAT yanlış / Web doğru` ve `SAT doğru / Web yanlış` sayıları ile her gruptan **yanılan modelin tahmin olasılığı en yüksek 3 örnek** (eşitlikte küçük kanonik indeks; 3'ten az varsa tümü) |
+| Canlı sunum demosu (`run_demo`) | Yeni bir deney değildir: E1 (`random, 224 px, shots="all", seed=0`) koşularında `runs.csv`'de seçilmiş `λ` ile Faz 4'ün aynı standartlaştırma + L-BFGS fonksiyonlarıyla `dinov3_sat`, `dinov3_web`, `clip` LP başlıkları (`W, b, mean, std`) yeniden eğitilip `results/demo/lp_{model}_e1_s0.npz` olarak kaydedilir ve `test_acc` eşleşmesi (`tolerans = 1e-3`; `run_demo`'da aşılırsa uyarı basıp devam, Bölüm 9.2 testinde `assert`) kontrol edilir. Varsayılan girdi `splits/random_test.json` içinden `index = 11229` (`Highway_2230.jpg`; hazır alternatifler `15583`, `22462`) veya `DEMO_IMAGE_PATH` (64×64 değilse önce PIL `BICUBIC` ile `64×64` `uint8`, ardından `224×224` ön işleme). `2 × 3` panel: üstte `Görüntü | SAT Patch-PCA | Web Patch-PCA`, altta `SAT | Web | CLIP` ilk 3 sınıf olasılığı (`%`); `figures/demo_ornek.png` olarak kaydedilir. Test kümesi indeksiyle çağrıldığında ve `features/{model}_224.npy` mevcutsa, tek görüntüden (`batch = 1`) çıkarılan demo özniteliği Faz 2 matrisinin ilgili satırıyla kosinüs benzerliği ve maksimum mutlak farkla karşılaştırılır; batch boyutu farkından (`64 → 1`) kaynaklı küçük `fp32` farkları beklendiği için eşitlik değil `cos ≥ 0.9999` eşiği kullanılır, eşiğin altında açık uyarı basılır ve demo devam eder (`image_path` girdilerinde veya `features/` yoksa kontrol atlanır) |
 
 **Görsel standartları (v1.7):** Bütün grafik başlıkları ve eksen etiketleri Türkçe yazılır. Doğruluk, fark ve normalize karışıklık matrisi değerleri grafiklerde **yüzde (`0–100` veya yüzde puan)** ölçeğinde çizilir ve eksen etiketinde `(%)` belirtilir; `results/*.csv` dosyaları `[0, 1]` oran ölçeğinde kalır. Bütün grafiklerde sabit model gösterim adları (`"DINOv3-SAT"`, `"DINOv3-Web"`, `"CLIP ViT-L/14"`, `"ResNet-18 (ince ayar)"`), renk körü dostu sabit Okabe–Ito paleti ve `ResNet-18 (ince ayar)` için kesikli çizgi (`"--"`) kullanılır.
 
@@ -338,6 +339,7 @@ ciktilar.zip                        # yalnızca Kaggle'da üretilir: splits/, fi
 features/                           # .gitignore'da; Kaggle Dataset olarak saklanır
   {dinov3_sat|dinov3_web}_{64|128|224}.npy, clip_224.npy
 results/
+  environment.json                  # çalışma ortamı: Python/kütüphane sürümleri, CUDA sürümü, GPU adı, UTC tarih, protocol_version, is_kaggle
   runs.csv
   lp_convergence.csv                # run_id, lambda, val_acc, n_iter, func_evals, final_loss, converged, selected
   model_checks.json
@@ -350,6 +352,7 @@ results/
   failure_sat_vs_web.csv            # group, group_total_count, both_correct_count, both_wrong_count, rank_in_group, index, filename, true_label, true_class, sat_pred_label, sat_pred_class, sat_pred_prob, web_pred_label, web_pred_class, web_pred_prob
   complexity.csv
   resnet_history.csv
+  demo/lp_{dinov3_sat|dinov3_web|clip}_e1_s0.npz # E1 seed 0 LP başlıkları (W, b, mean, std, lambda, test_acc; .gitignore'da !results/demo/*.npz istisnasıyla)
   predictions/{run_id}.npy          # LP ve ResNet: (N_test, 10) float32 olasılık; kNN: (N_test,) int64 sınıf tahmini (random N_test=4050, geo N_test=4061)
 figures/
   ornek_goruntuler.png
@@ -364,6 +367,10 @@ figures/
   mekansal_yakinlik_dagilimi.png
   basarisizlik_sat_en_yuksek_guvenli_5.png
   basarisizlik_sat_web_karsilastirma.png
+  demo_ornek.png
+scripts/                            # notebook dışı bağımsız doğrulama araçları (Kaggle'da çalıştırılmaz)
+  compare_runs.py                   # temiz çalıştırma çıktılarını önceki faz çıktılarıyla karşılaştırır
+  check_readme.py                   # README.md içindeki sayısal tabloların results/*.csv ile eşleştiğini doğrular
 ```
 
 **`runs.csv` sütunları ve kuralları:**
@@ -375,6 +382,7 @@ figures/
 - **Tahmin dosyaları (`predictions/{run_id}.npy`):** ResNet-18 ve LP koşularında `(N_test, 10)` `float32` softmax olasılık matrisi; kNN koşularında eşitlik kırma kuralı uygulanmış `(N_test,)` `int64` sınıf tahmin dizisi (`N_test`: rastgele bölmede `4050`, coğrafi bölmede `4061`).
 - **Metrik ölçeği:** `val_acc`, `test_acc`, `test_macro_f1` değerleri `[0, 1]` aralığında oran olarak saklanır.
 - **Atomik yazma sırası ve devam ettirme (resume):** Bütün yazımlar geçici dosyadan `os.replace` ile atomik yapılır; `runs.csv` satırı her zaman **en son** yazılır ve koşunun tamamlanma işaretidir. Faz 3'te koşu başına `(1) predictions → (2) resnet_history.csv → (3) runs.csv`; Faz 4'te koşu bitince `predictions/{run_id}.npy`, grup (`model × resolution × split × classifier`) sonunda ise `(1) lp_convergence.csv` (LP için, koşu başına 7 satır) → `(2) en son runs.csv` yazılır. Yeniden çalıştırmada doğrulama koşu bazında yapılır (LP için `lp_convergence.csv`'de 7 satır dahil); eksik veya tutarsız koşular diğer `run_id` kayıtlarına dokunulmadan yeniden çalıştırılır.
+- **Konsol çıktı okunabilirliği ve doğrulama betikleri (v1.8):** Teslim edilecek `.ipynb` çıktılarının okunabilir kalması için uzun eğitim döngüleri, ilerleme çubukları ve `ciktilar.zip` içerik dökümü dosya çıktılarını ve hesaplamaları değiştirmeden özet satırlara indirilir. `scripts/compare_runs.py` (temiz çalıştırma vs. önceki faz çıktıları karşılaştırması) ve `scripts/check_readme.py` (`README.md` tabloları vs. `results/*.csv` eşleşmesi) notebook dışında çalışan depo doğrulama araçlarıdır.
 
 ---
 
@@ -418,3 +426,4 @@ Herhangi biri beklenenden farklıysa çalışma durur ve sonuç bu belgenin Değ
 | 05.12.2026 | v1.5 | Faz 3 plan soruları üzerine netleştirmeler (deney kararı değişmedi): ResNet-18 epoch tarzı batch örnekleme (`drop_last=False`), görüntü başına bağımsız veri artırma, 0. adımda doğrulama olmaması ve eşitlikte erken adım/epoch seçimi, 224 px `uint8` RAM önbelleği ve GPU'da normalizasyon, `CUBLAS_WORKSPACE_CONFIG` konumu; `run_id` biçimi, `runs.csv` sütun kuralları (`experiment`, `hparam`, `feature_dim=512`, `converged=NaN`, oran ölçeği) ve atomik yazma/devam ettirme sırası | Kodlama ajanının Faz 3 planında sorduğu belirsizlikler |
 | 06.12.2026 | v1.6 | Faz 4 plan soruları üzerine netleştirmeler (deney kararı değişmedi): LP standartlaştırmada `ddof=0`, her λ için sıfırdan başlatma, `max_eval` PyTorch varsayılanı, `converged` tanımı ve `lp_convergence.csv`; LP `(N_test, 10)` `float32` ve kNN `(N_test,)` `int64` tahmin biçimleri; E1–E4 `experiment` atama kuralı; `train_time_s`/`infer_time_s` kapsamı ve `complexity.csv` 224 px güncellemesi; grup bazlı atomik yazma sırası | Kodlama ajanının Faz 4 planında sorduğu belirsizlikler |
 | 07.12.2026 | v1.7 | Faz 5 plan soruları üzerine netleştirmeler (deney kararı değişmedi): bootstrap'ta karşılaştırma başına `default_rng(12345)` ve `1000`'lik blok çekim sırası, vektörel `bincount`/Macro-F1 hesabı, ResNet-18'in bootstrap dışı betimsel referans kalması; karışıklık matrisi ortalama tanımı, görüntü/model başına bağımsız Patch-PCA (`nearest` çizim), başarısızlık 3+3 seçim kuralı, grafiklerde `%` ölçeği, sabit Okabe–Ito model renkleri ve `"Tümü"` ayırıcısı; betimsel Haversine mekânsal yakınlık analizi (`R = 6371.0 km`, `< 1 km`); yeni CSV şemaları ve figür adları | Kodlama ajanının Faz 5 planında sorduğu belirsizlikler |
+| 08.12.2026 | v1.8 | Faz 6 plan soruları üzerine netleştirmeler (deney kararı değişmedi): E1 `seed 0` LP başlıklarının yeniden eğitilip `results/demo/lp_{model}_e1_s0.npz` olarak kaydedildiği `2×3` canlı demo (`DEFAULT_DEMO_INDEX = 11229`, `DEMO_LP_ACC_TOL = 1e-3`, `.gitignore`'da `!results/demo/*.npz` istisnası); `results/environment.json` ortam kaydı; dosya çıktılarını değiştirmeyen konsol çıktı kısaltmaları; notebook dışı `scripts/compare_runs.py` ve `scripts/check_readme.py` doğrulama araçları | Kodlama ajanının Faz 6 planında sorduğu belirsizlikler |
