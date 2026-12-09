@@ -1,5 +1,5 @@
 {
-  "protocol_version": "v1.4",
+  "protocol_version": "v1.8",
   "models": {
     "dinov3_sat": {
       "hf_id": "facebook/dinov3-vitl16-pretrain-sat493m",
@@ -90,5 +90,5 @@
     }
   },
   "dinov3_params_equal": true,
-  "updated_at_utc": "2026-12-05T16:44:06.133162+00:00"
+  "updated_at_utc": "2026-12-08T15:54:16.019216+00:00"
 }

@@ -5,6 +5,7 @@
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
+#       jupytext_version: 1.19.8
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -16,14 +17,22 @@
 #
 # - **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
 # - **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
-# - **Protokol Sürümü:** `PROTOCOL.md` v1.7
+# - **Protokol Sürümü:** `PROTOCOL.md` v1.8
 #
-# Bu çalışma defteri, deney protokolündeki kararları birebir uygulayacak biçimde tekil ve kendi kendine yeten bir yapıda hazırlanmıştır. Hesaplanan tüm ara ürünler (`splits/`, `cache/`, `features/`, `results/`, `figures/`) diske kaydedilir; kayıtlı dosya mevcutsa yeniden hesaplanmadan doğrudan yüklenir.
+# Bu çalışma defteri, deney protokolündeki bütün kararları dış kod bağımlılığı olmaksızın tek başına uygulayan uçtan uca teslim defteridir. Hesaplanan tüm ara ürünler (`splits/`, `cache/`, `features/`, `results/`, `figures/`) atomik olarak diske kaydedilir; kayıtlı ve doğrulanmış dosya mevcutsa yeniden hesaplanmadan doğrudan yüklenir.
+
+# %% [markdown]
+# ## Nasıl Çalıştırılır?
+#
+# 1. **Kaggle Sıfırdan Temiz Çalıştırma (Teslim Koşusu):** Hiçbir girdi veri kümesi (*Input*) bağlamadan sağ panelden **`Accelerator = GPU T4`** ve **`Internet = On`** seçilir; **Add-ons → Secrets** altında `HF_TOKEN` anahtarının etkin olduğu ve Hugging Face hesabında `facebook/dinov3-vitl16-pretrain-sat493m` ile `facebook/dinov3-vitl16-pretrain-lvd1689m` modellerinin lisans onayının verildiği doğrulanır. **`Save Version → Save & Run All`** başlatıldığında Zenodo indirme ve bölmeler (~10–17 dk), 7 öznitelik matrisinin çıkarımı (~95 dk), ResNet-18 25 tam ince ayar koşusu (~150 dk), dondurulmuş öznitelikler üzerinde 580 LP/kNN koşusu (~33 dk), bootstrap/görseller/testler/demo (~8 dk) sırasıyla toplam **~4,8–5,2 saatte** tamamlanır ve çıktılar `/kaggle/working/ciktilar.zip` arşivinde paketlenir.
+# 2. **Sunum Günü Modu (Canlı Demo):** Final sürümün çıktısı (ve varsa öznitelik/önbellek veri kümesi) **Add Input** ile oturuma bağlanıp bir kez **`Run All`** çalıştırılır (`sync_kaggle_inputs` tüm hazır dosyaları `/kaggle/working` altına kopyalar; Faz 1–5 yeniden eğitim yapmadan ~1,5–2,7 dakikada atlanır ve modeller demo önbelleğine hazırlanır). Ardından yalnızca **Bölüm 10 (`10.2`)** hücresindeki `run_demo(index=...)` veya `run_demo(image_path="...")` çağrısı farklı test indeksleriyle (`11229`, `15583`, `22462`) saniyeler içinde (`< 0,5 sn`) canlı olarak tekrar çalıştırılır.
+# 3. **Yerel Ortam Davranışı:** Yerel bilgisayarda varsayılan `ALLOW_DOWNLOAD = False` olduğundan otomatik büyük veri indirmesi yapılmaz; GPU, görüntü önbelleği veya `HF_TOKEN` yoksa yalnızca ilgili ağır adımlar açık `BİLGİ:` mesajıyla atlanır, buna karşılık mevcut `results/` doğrulamaları ve **30 grupluk sentetik birim testleri** CPU üzerinde eksiksiz çalışır.
+# 4. **Önbellek ve Devam Ettirilebilirlik (Resume):** Tüm CSV, JSON, `.npy`/`.npz` ve PNG yazımları geçici dosya + `os.replace` ile atomik yapılır; yarıda kalan bir oturumun çıktısı bir sonraki koşuya girdi olarak bağlandığında tamamlanmış koşular ve görseller atlanarak yalnızca eksik adımdan devam edilir.
 
 # %% [markdown]
 # ## 0. Ortam ve tekrar üretilebilirlik
 #
-# Bu bölümde çalışma ortamı algılanır, Kaggle ortamında coğrafi koordinat okuması gerekecekse eksik olabilecek paketler (`rasterio`, `pyproj`) kurulur, kütüphane sürümleri raporlanır, rastgelelik tohumları sabitlenir, önceki fazların çıktıları `/kaggle/input` altından `/kaggle/working` altına aktarılır ve tüm yollar tek bir yapılandırma hücresinde tanımlanır.
+# Bu bölümde çalışma ortamı (`Kaggle` veya yerel depo kökü) otomatik algılanır, yalnızca coğrafi koordinat okuması gerekecekse eksik olabilecek `rasterio`/`pyproj` paketleri kurulur ve donanım/yazılım sürümleri `results/environment.json` dosyasına kaydedilir (`PROTOCOL.md` Bölüm 0.5 ve 12). Tekrar üretilebilirliği güvence altına almak amacıyla Python, NumPy ve PyTorch/CUDA rastgelelik tohumları sabitlenir ve deterministik cuBLAS çalışma alanı (`CUBLAS_WORKSPACE_CONFIG=":4096:8"`) PyTorch CUDA bağlamı başlatılmadan önce tanımlanır (`PROTOCOL.md` Bölüm 3.6 ve 6). Kaggle oturumlarında `/kaggle/input` altındaki önceki faz çıktıları üzerine yazmadan `/kaggle/working` dizinine aktarılır. Ayrıca deney protokolündeki bütün dosya yolları, model normalizasyon katsayıları, hiperparametre ızgaraları ve sabit Okabe–Ito görsel paleti tek bir yapılandırma hücresinde toplanır.
 
 # %%
 # Kaggle ortamında yalnızca coğrafi koordinat tablosu henüz yoksa rasterio/pyproj kurulumu yapılır
@@ -125,7 +134,7 @@ def _opsiyonel_surum(paket_adi: str) -> str:
 
 
 def get_environment_info() -> dict[str, Any]:
-    """Çalışma ortamı ve kütüphane sürümlerini sözlük olarak toplar."""
+    """Çalışma ortamı, kütüphane sürümleri ve CUDA/GPU donanım bilgisini sözlük olarak toplar."""
     cuda_var = bool(torch.cuda.is_available())
     return {
         "python": sys.version.split()[0],
@@ -142,6 +151,8 @@ def get_environment_info() -> dict[str, Any]:
         "rasterio": _opsiyonel_surum("rasterio"),
         "pyproj": _opsiyonel_surum("pyproj"),
         "cuda_available": cuda_var,
+        "cuda_version": torch.version.cuda,
+        "gpu_count": int(torch.cuda.device_count()) if cuda_var else 0,
         "gpu_name": torch.cuda.get_device_name(0) if cuda_var else None,
     }
 
@@ -302,10 +313,21 @@ SPATIAL_DIST_FIG_PATH: Path = FIGURES_DIR / "mekansal_yakinlik_dagilimi.png"
 FAILURE_TOP5_FIG_PATH: Path = FIGURES_DIR / "basarisizlik_sat_en_yuksek_guvenli_5.png"
 FAILURE_COMPARE_FIG_PATH: Path = FIGURES_DIR / "basarisizlik_sat_web_karsilastirma.png"
 
+# Faz 6 ortam kaydı ve canlı sunum demosu yolları / sabitleri (PROTOCOL.md 9, 12 v1.8)
+ENVIRONMENT_JSON_PATH: Path = RESULTS_DIR / "environment.json"
+DEMO_DIR: Path = RESULTS_DIR / "demo"
+DEMO_FIG_PATH: Path = FIGURES_DIR / "demo_ornek.png"
+DEFAULT_DEMO_INDEX: int = 11229  # Highway_2230.jpg (random_test içinde; alternatifler: 15583, 22462)
+DEMO_ALT_INDICES: tuple[int, int] = (15583, 22462)
+DEMO_IMAGE_PATH: str | Path | None = None
+DEMO_LP_ACC_TOL: float = 1e-3
+DEMO_FEATURE_COS_TOL: float = 0.9999  # demo öznitelik ↔ Faz 2 matris satırı kosinüs eşiği
+DEMO_MODELS: tuple[str, str, str] = ("dinov3_sat", "dinov3_web", "clip")
+
 OUTPUT_ZIP_PATH: Path = ROOT_DIR / "ciktilar.zip"
 
 # Protokol ve Zenodo kaynak sabitleri
-PROTOCOL_VERSION: str = "v1.7"
+PROTOCOL_VERSION: str = "v1.8"
 ZENODO_RECORD_ID: str = "7711810"
 ZENODO_DOI: str = "10.5281/zenodo.7711810"
 ZENODO_API_URL: str = f"https://zenodo.org/api/records/{ZENODO_RECORD_ID}"
@@ -689,15 +711,40 @@ if IS_KAGGLE:
     else:
         print("  /kaggle/input altında aktarılacak klasör (splits/cache/features/results/figures) bulunamadı.")
 
+
+def save_environment_record(
+    env_info: Mapping[str, Any],
+    out_path: Path,
+    protocol_version: str = PROTOCOL_VERSION,
+    is_kaggle: bool = IS_KAGGLE,
+) -> dict[str, Any]:
+    """
+    Raporun donanım ve yazılım bölümü için Python/kütüphane sürümlerini, CUDA/GPU bilgisini,
+    UTC çalıştırma tarihini, protokol sürümünü ve ortam bayrağını atomik JSON olarak kaydeder.
+    """
+    kayit: dict[str, Any] = {
+        "protocol_version": str(protocol_version),
+        "is_kaggle": bool(is_kaggle),
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        **dict(env_info),
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    gecici = out_path.with_suffix(".json.tmp")
+    gecici.write_text(json.dumps(kayit, indent=2) + "\n", encoding="utf-8", newline="\n")
+    os.replace(gecici, out_path)
+    return kayit
+
+
+if IS_KAGGLE or not ENVIRONMENT_JSON_PATH.is_file():
+    _ORTAM_KAYDI = save_environment_record(ENV_INFO, ENVIRONMENT_JSON_PATH)
+    print(f"Ortam kaydı yazıldı: {ENVIRONMENT_JSON_PATH}")
+else:
+    print(f"Ortam kaydı mevcut: {ENVIRONMENT_JSON_PATH}")
+
 # %% [markdown]
 # ## 1. Veri seti
 #
-# Bu bölümde `PROTOCOL.md` Bölüm 3.1–3.6 kapsamındaki adımlar uygulanır:
-# 1. Faz 1 çıktılarının tamamı (`splits/` ve `cache/eurosat_rgb_uint8.npy`) mevcutsa zip indirme ve MD5 adımları tamamen atlanarak lisans bilgisi `splits/manifest.json` dosyasından okunur; eksik varsa Zenodo (`DOI: 10.5281/zenodo.7711810`) kaydından indirilip MD5 doğrulaması yapılır.
-# 2. Zip içi klasör yapısının varsayımsız tespiti, sınıf sayılarının doğrulanması, `0–26999` kanonik indeks tablosunun (`splits/index.csv`) ve sıkıştırılmamış uint8 görüntü önbelleğinin (`cache/eurosat_rgb_uint8.npy`) oluşturulması, sınıf başına ilk görüntülerle `figures/ornek_goruntuler.png` ızgarasının çizilmesi.
-# 3. Sabit test setli (%15) ve 10 tohumlu tabakalı **rastgele bölme** (`splits/random_test.json`, `splits/random_seed{0..9}.json`).
-# 4. `EuroSAT_MS.zip` diske açılmadan `rasterio` `zip://` yoluyla GeoTIFF başlıklarından WGS84 merkez koordinatlarının okunması (`splits/geo_coords.csv`) ve `0,5°` ızgara tabanlı **coğrafi bölme** (`splits/geo_test.json`, `splits/geo_seed{0..9}.json`).
-# 5. Her iki bölme türü ve 10 tohum için iç içe (`1 ⊂ 5 ⊂ 10 ⊂ 100`) **few-shot örnek seçimi** (`splits/fewshot_{random|geo}_seed{0..9}.json`) ve özet `splits/manifest.json` kaydı.
+# Bu bölümde EuroSAT veri kümesi Zenodo kaydından (`DOI: 10.5281/zenodo.7711810`) indirilip MD5 özetleriyle doğrulanır ve bütün deneylerin ortak referansı olan `0–26999` kanonik görüntü indeksi (`splits/index.csv`) ile sıkıştırılmamış `uint8` RGB önbelleği (`cache/eurosat_rgb_uint8.npy`) oluşturulur (`PROTOCOL.md` Bölüm 3.1–3.2). Ana deneyler (**E1–E3**) için `%15` sabit tabakalı test kümesi ve 10 tohumlu eğitim/doğrulama ayrımı üretilir (`PROTOCOL.md` Bölüm 3.3). Coğrafi genelleme deneyi (**E4 / H₃**) için 13 bantlı GeoTIFF başlıklarından piksel verisi okunmadan yalnızca WGS84 merkez koordinatları çıkarılır ve komşu yamalar arasındaki mekânsal sızıntıyı azaltmak üzere `0,5° × 0,5°` blok tabanlı bölmeler oluşturulur (`PROTOCOL.md` Bölüm 3.4). Son adımda etiket verimliliği analizinde (**E2 / H₂**) örneklem şansını kontrol altında tutmak için `1 ⊂ 5 ⊂ 10 ⊂ 100` iç içe (nested) few-shot alt kümeleri seçilerek `splits/` altına kaydedilir (`PROTOCOL.md` Bölüm 3.5).
 
 # %%
 # 1.1 Faz 1 çıktı bütünlüğü kontrolü, Zenodo meta veri sorgusu ve önbellekli zip hazırlama
@@ -759,6 +806,7 @@ def download_file_stream(url: str, target_path: Path, expected_md5: str) -> str:
             unit_scale=True,
             unit_divisor=1024,
             desc=f"İndiriliyor: {target_path.name}",
+            mininterval=10.0,
         ) as ilerleme:
             for parca in yanit.iter_content(chunk_size=1024 * 1024):
                 if parca:
@@ -1067,6 +1115,7 @@ def build_or_load_rgb_cache(
             index_df.itertuples(index=False),
             total=len(index_df),
             desc="RGB görüntüleri kanonik sırayla önbelleğe yazılıyor",
+            mininterval=10.0,
         ):
             ham_bayt = zf.read(satir.rel_path)
             with Image.open(io.BytesIO(ham_bayt)) as img:
@@ -1333,7 +1382,11 @@ def read_ms_zip_wgs84_coords(
 
     # GDAL_DISABLE_READDIR_ON_OPEN='EMPTY_DIR' her dosyada tüm zip dizininin tekrar taranmasını önler
     with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR"):
-        for ic_yol in tqdm(ms_rel_paths, desc="MS GeoTIFF başlıklarından koordinat okunuyor"):
+        for ic_yol in tqdm(
+            ms_rel_paths,
+            desc="MS GeoTIFF başlıklarından koordinat okunuyor",
+            mininterval=10.0,
+        ):
             govde = PurePosixPath(ic_yol).stem
             if govde in koordinatlar or govde in okuma_hatalari:
                 raise RuntimeError(f"EuroSAT_MS.zip içinde tekrarlanan dosya gövdesi: {govde}")
@@ -1885,10 +1938,7 @@ if (
 # %% [markdown]
 # ## 2. Ön işleme
 #
-# `PROTOCOL.md` Bölüm 4.2 uyarınca bütün modeller için ön işleme adımları `AutoImageProcessor` yeniden boyutlandırma/kırpma boru hattı kullanılmadan elle uygulanır:
-# 1. `64×64` `uint8` RGB görüntüler, hedef çözünürlük `R = 64` ise yeniden boyutlandırılmaz; `R ∈ {128, 224}` ise PIL `Image.resize((R, R), BICUBIC)` ile `uint8` uzayında büyütülür ve `np.array(..., copy=True)` ile kopyalanır (değerler otomatik olarak `[0, 255]` aralığında kalır).
-# 2. Piksel değerleri `255.0`'a bölünerek `[0, 1]` aralığında `float32` tensöre dönüştürülür.
-# 3. Modele özgü `mean` ve `std` değerleriyle kanal bazında standartlaştırılır; dondurulmuş öznitelik çıkarımında veri artırma uygulanmaz.
+# Modeller arasındaki karşılaştırmanın yalnızca ön eğitim verisini yansıtması için `AutoImageProcessor` içindeki varsayılan merkez kırpma ve yeniden boyutlandırma adımları devre dışı bırakılarak tüm modellere ortak, kontrollü bir ön işleme hattı uygulanır (`PROTOCOL.md` Bölüm 1 ve 4.2). `64×64` `uint8` EuroSAT görüntüleri `R = 64` çözünürlüğünde olduğu gibi korunur; `R ∈ {128, 224}` hedeflerinde PIL `Image.resize((R, R), Image.BICUBIC)` ile `uint8` uzayında büyütülüp `[0, 1]` `float32` aralığına ölçeklenir. Ardından her görüntü yalnızca ilgili modelin kendi ön eğitim dağılımına ait `(mean, std)` katsayılarıyla kanal bazında normalize edilir; dondurulmuş öznitelik çıkarımında veri artırma uygulanmaz. Canlı demoda kullanıcı tarafından dışarıdan verilen keyfi boyutlu görüntüler de aynı hattın girişine girmeden önce `64×64` `uint8` EuroSAT biçimine getirilir (`PROTOCOL.md` Bölüm 9 v1.8).
 
 # %%
 # 2.1 Yeniden boyutlandırma ve modele özgü normalizasyon saf fonksiyonları (PROTOCOL.md 4.2)
@@ -1935,6 +1985,71 @@ def preprocess_rgb_batch(
     return (x - mean_t) / std_t
 
 
+def prepare_demo_rgb64_uint8(
+    index: int | None = None,
+    image_path: str | Path | None = None,
+    rgb_uint8: np.ndarray | None = None,
+    index_df: pd.DataFrame | None = None,
+    random_test_idx: np.ndarray | None = None,
+    default_index: int = DEFAULT_DEMO_INDEX,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """
+    Canlı demo için tekil girdi görüntüsünü (64, 64, 3) uint8 EuroSAT biçimine hazırlar (PROTOCOL.md 9 v1.8):
+    - image_path verilmişse: RGB olarak okur; boyutu 64x64 değilse önce PIL BICUBIC ile 64x64'e dönüştürür.
+    - image_path None ise : random_test kümesindeki kanonik indeksi doğrular ve rgb_uint8 önbelleğinden alır.
+    """
+    if image_path is not None:
+        yol = Path(image_path)
+        if not yol.is_file():
+            raise FileNotFoundError(f"Demo görüntü dosyası bulunamadı: {yol}")
+        with Image.open(yol) as ham_img:
+            rgb_img = ham_img.convert("RGB")
+            orijinal_boyut = rgb_img.size  # (genişlik, yükseklik)
+            if rgb_img.size != (IMAGE_SHAPE[1], IMAGE_SHAPE[0]):
+                rgb_img = rgb_img.resize((IMAGE_SHAPE[1], IMAGE_SHAPE[0]), resample=BICUBIC_RESAMPLE)
+            arr64 = np.array(rgb_img, dtype=np.uint8, copy=True)
+        assert arr64.shape == IMAGE_SHAPE and arr64.dtype == np.uint8
+        return arr64, {
+            "source": "custom_file",
+            "index": None,
+            "filename": yol.name,
+            "original_size": orijinal_boyut,
+            "true_label": None,
+            "true_class": None,
+        }
+
+    secili_idx = int(default_index if index is None else index)
+    if random_test_idx is not None:
+        test_kumesi = set(np.asarray(random_test_idx, dtype=np.int64).tolist())
+        assert secili_idx in test_kumesi, (
+            f"Demo indeksi ({secili_idx}) splits/random_test.json içinde yer almalıdır!"
+        )
+
+    dosya_adi = f"index_{secili_idx}"
+    gercek_etiket: int | None = None
+    gercek_sinif: str | None = None
+    if index_df is not None:
+        assert 0 <= secili_idx < len(index_df), f"Geçersiz kanonik indeks: {secili_idx}"
+        satir = index_df.iloc[secili_idx]
+        dosya_adi = str(satir["filename"])
+        gercek_etiket = int(satir["label"])
+        gercek_sinif = str(satir["class_name"])
+
+    meta = {
+        "source": "random_test",
+        "index": secili_idx,
+        "filename": dosya_adi,
+        "original_size": (IMAGE_SHAPE[1], IMAGE_SHAPE[0]),
+        "true_label": gercek_etiket,
+        "true_class": gercek_sinif,
+    }
+    if rgb_uint8 is None:
+        return None, meta
+    arr64 = np.array(rgb_uint8[secili_idx], dtype=np.uint8, copy=True)
+    assert arr64.shape == IMAGE_SHAPE and arr64.dtype == np.uint8
+    return arr64, meta
+
+
 _norm_tablo_df = pd.DataFrame(
     [
         {
@@ -1951,7 +2066,7 @@ print(_norm_tablo_df.to_string(index=False))
 # %% [markdown]
 # ## 3. Temel çizgi
 #
-# Bu bölümde `PROTOCOL.md` Bölüm 6 ve Bölüm 12 (v1.5) kapsamındaki **ResNet-18 tam ince ayar (fine-tuning)** temel çizgi modelinin, görüntü başına bağımsız veri artırmasının, epoch tarzı deterministik eğitim döngüsünün ve koşu bazlı atomik devam ettirme (resume) mekanizmasının **yalnızca sınıf ve fonksiyon tanımları** yer alır. Koşuların çalıştırılması, karmaşıklık ölçümü ve öğrenme eğrisi çizimi Bölüm 5'te gerçekleştirilir.
+# Bu bölümde dondurulmuş büyük görsel temsillerin sağladığı kazanımı uçtan uca eğitilen klasik bir evrişimli ağla kıyaslayabilmek için **ImageNet-1K ön eğitimli ResNet-18 tam ince ayar (fine-tuning)** temel çizgi modeli tanımlanır (`PROTOCOL.md` Bölüm 6 ve 13.6). Uydu görüntülerinin yönelim simetrisine uygun biçimde her eğitim görüntüsü için bağımsız yatay/dikey çevirme ve `0°/90°/180°/270°` döndürme uygulayan deterministik veri artırma hattı kurulur. Tam veride 15 epoch, few-shot düzeylerinde (`K ∈ {1, 5, 10, 100}`) sabit 500 optimizasyon adımı boyunca yalnızca doğrulama kaybını izleyen ve en düşük doğrulama kaybındaki ağırlıkları seçip test kümesini tek sefer değerlendiren eğitim fonksiyonları burada tanımlanır (`PROTOCOL.md` Bölüm 0.3 ve 6). Şablon düzenini korumak amacıyla bu hücreler yalnızca tanım içerir; 25 koşunun çalıştırılması Bölüm 5'te gerçekleştirilir.
 
 # %%
 # 3.1 ResNet-18 model, veri kümesi ve görüntü başına bağımsız veri artırma tanımları (PROTOCOL.md 6)
@@ -2918,7 +3033,10 @@ def run_resnet18_baseline_suite(
             f"{len(eksik_gorevler)} çalıştırılacak ==="
         )
 
-        for sira_no, gorev in enumerate(gorevler, start=1):
+        shots_log: dict[str, list[dict[str, Any]]] = {}
+        shots_atlanan: dict[str, int] = {}
+
+        for gorev in gorevler:
             run_id = str(gorev["run_id"])
             shots_str = str(gorev["shots"])
             seed_int = int(gorev["seed"])
@@ -2933,7 +3051,7 @@ def run_resnet18_baseline_suite(
                 expected_test_rows=len(random_test_idx),
                 num_classes=len(CLASS_NAMES),
             ):
-                print(f"  [{sira_no:02d}/{len(gorevler):02d}] Atlandı (tam): {run_id}")
+                shots_atlanan[shots_str] = shots_atlanan.get(shots_str, 0) + 1
                 continue
 
             # Yarım kalmış olası kalıntıları yalnızca bu run_id için temizle
@@ -2971,12 +3089,15 @@ def run_resnet18_baseline_suite(
                 hist_csv_path=hist_csv_path,
                 pred_dir=pred_dir,
             )
-            print(
-                f"  [{sira_no:02d}/{len(gorevler):02d}] Tamamlandı: {run_id} | "
-                f"{run_row['hparam_name']}={run_row['hparam_value']} | "
-                f"val_acc={run_row['val_acc']:.4f} | test_acc={run_row['test_acc']:.4f} | "
-                f"macro_f1={run_row['test_macro_f1']:.4f} | süre={run_row['train_time_s']:.1f} sn"
-            )
+            shots_log.setdefault(shots_str, []).append(run_row)
+            if len(shots_log[shots_str]) + shots_atlanan.get(shots_str, 0) == len(RESNET_SEEDS):
+                grup_satirlar = shots_log[shots_str]
+                ort_acc = float(np.mean([r["test_acc"] for r in grup_satirlar]))
+                top_sn = float(np.sum([r["train_time_s"] for r in grup_satirlar]))
+                print(
+                    f"  ResNet-18 K={shots_str:3s}: {len(grup_satirlar)} yeni koşu tamamlandı "
+                    f"(atlanan={shots_atlanan.get(shots_str, 0)}) | ort. test_acc={ort_acc:.4f} | toplam süre={top_sn:.1f} sn"
+                )
     finally:
         del images_224_uint8
         gc.collect()
@@ -2989,10 +3110,7 @@ def run_resnet18_baseline_suite(
 # %% [markdown]
 # ## 4. Önerilen yöntem
 #
-# Bu bölümde dondurulmuş görüntü kodlayıcılarıyla (`fp32`, `model.eval()`, `torch.inference_mode()`) kanonik sırada (`batch = 64`) öznitelik çıkarımı ve `PROTOCOL.md` Bölüm 10 kapsamındaki karmaşıklık ölçümleri gerçekleştirilir:
-# - **DINOv3-SAT (`facebook/dinov3-vitl16-pretrain-sat493m`)** ve **DINOv3-Web (`facebook/dinov3-vitl16-pretrain-lvd1689m`):** `last_hidden_state` çıktısında `[CLS, R adet register, patch'ler]` diziliminden register token'ları atılarak `concat(CLS, patch_mean)` ile **2048 boyutlu** öznitelik vektörü üretilir (`64`, `128`, `224` px).
-# - **CLIP ViT-L/14 (`openai/clip-vit-large-patch14`):** `CLIPVisionModel` çıktısındaki `pooler_output` ile **1024 boyutlu** öznitelik vektörü üretilir (`224` px).
-# - Yedi öznitelik matrisinin tamamı `features/` altında mevcutsa modeller belleğe hiç yüklenmez.
+# Araştırma sorusundaki tek kontrollü değişken olan **ön eğitim verisi alanını** izole etmek için mimarisi ve parametre sayısı birebir aynı iki dondurulmuş ViT-L/16 omurgası — uydu görüntüsüyle ön eğitimli **DINOv3-SAT (`SAT-493M`)** ve web görüntüsüyle ön eğitimli **DINOv3-Web (`LVD-1689M`)** — ile metin-denetimli referans modeli **CLIP ViT-L/14** `fp32` hassasiyetinde değerlendirilir (`PROTOCOL.md` Bölüm 1 ve 4). DINOv3 modellerinde register token'ları dışlanarak `concat(CLS, patch_mean)` ile **2048 boyutlu** (`64`, `128`, `224 px`), CLIP modelinde `pooler_output` ile **1024 boyutlu** (`224 px`) toplam **7 öznitelik matrisi** çıkarılır ve `FlopCounterMode` / GPU ileri geçiş hızı ölçümleri kaydedilir (`PROTOCOL.md` Bölüm 4.1–4.3 ve 10). Çıkarılan dondurulmuş temsiller üzerinde yalnızca eğitim kümesinden standartlaştırılan tam-batch **L-BFGS Linear Probe (LP)** ve L2-normalize **kosinüs kNN** sınıflandırıcıları tanımlanır (`PROTOCOL.md` Bölüm 5.1–5.3). Yedi öznitelik matrisinin tamamı `features/` altında mevcutsa ağır omurga modelleri yeniden yüklenmez.
 
 # %%
 # 4.1 Token okuma, DINOv3/CLIP öznitelik havuzlama ve model doğrulama fonksiyonları (PROTOCOL.md 0.4, 4.1-4.3)
@@ -3319,6 +3437,7 @@ def extract_full_feature_matrix(
         for bas in tqdm(
             range(0, n_goruntu, batch_size),
             desc=f"Öznitelik çıkarılıyor: {model_key}_{resolution}",
+            mininterval=10.0,
         ):
             bitis = min(bas + batch_size, n_goruntu)
             batch_uint8 = rgb_uint8[bas:bitis]
@@ -4451,6 +4570,9 @@ def run_frozen_experiments_suite(
                     alt_gruplar[alt_k] = []
                 alt_gruplar[alt_k].append(g)
 
+            t_matris_bas = time.perf_counter()
+            matris_yeni_satirlar: list[dict[str, Any]] = []
+
             for bolme_adi, sinif_adi in alt_grup_sirasi:
                 grup_gorevleri = alt_gruplar[(bolme_adi, sinif_adi)]
                 beklenen_nt = n_random_test if bolme_adi == "random" else n_geo_test
@@ -4471,12 +4593,12 @@ def run_frozen_experiments_suite(
 
                 yeni_run_satirlari: list[dict[str, Any]] = []
                 yeni_conv_satirlari: list[dict[str, Any]] = []
-                t_grup_bas = time.perf_counter()
 
                 for g in tqdm(
                     grup_eksik,
                     desc=f"Faz 4: {m_adi}_{coz} | {bolme_adi} | {sinif_adi}",
                     leave=False,
+                    mininterval=5.0,
                 ):
                     rid = str(g["run_id"])
                     shots_str = str(g["shots"])
@@ -4588,12 +4710,14 @@ def run_frozen_experiments_suite(
                     runs_map[str(r_satir["run_id"])] = r_satir
                     if sinif_adi == "lp":
                         valid_lp_conv_ids.add(str(r_satir["run_id"]))
+                matris_yeni_satirlar.extend(yeni_run_satirlari)
 
-                grup_sn = time.perf_counter() - t_grup_bas
-                ort_acc = float(np.mean([r["test_acc"] for r in yeni_run_satirlari]))
+            if matris_yeni_satirlar:
+                matris_sn = time.perf_counter() - t_matris_bas
+                ort_acc_m = float(np.mean([r["test_acc"] for r in matris_yeni_satirlar]))
                 print(
-                    f"  Grup tamamlandı: {m_adi}_{coz} | {bolme_adi:6s} | {sinif_adi:3s} | "
-                    f"{len(yeni_run_satirlari):2d} koşu | ort. test_acc={ort_acc:.4f} | süre={grup_sn:.1f} sn"
+                    f"  Matris tamamlandı: {m_adi}_{coz:3d} | {len(matris_yeni_satirlar):3d} koşu | "
+                    f"ort. test_acc={ort_acc_m:.4f} | süre={matris_sn:.1f} sn"
                 )
         finally:
             del feat_gpu
@@ -4606,13 +4730,234 @@ def run_frozen_experiments_suite(
     update_complexity_with_e1_times(runs_df, complexity_csv_path)
     return True, runs_df, lp_conv_df
 
+
+def fit_or_load_demo_lp_head(
+    model_key: str,
+    demo_dir: Path,
+    features_dir: Path | None = None,
+    runs_df: pd.DataFrame | None = None,
+    index_df: pd.DataFrame | None = None,
+    random_splits: Mapping[int, Mapping[str, np.ndarray]] | None = None,
+    random_test_idx: np.ndarray | None = None,
+    acc_tol: float = DEMO_LP_ACC_TOL,
+    warn_on_mismatch: bool = True,
+    num_classes: int = 10,
+) -> dict[str, Any] | None:
+    """
+    Canlı sunum demosu için E1 (random, 224 px, shots='all', seed=0) LP başlığını hazırlar (PROTOCOL.md 9, 12 v1.8):
+    1) results/demo/lp_{model_key}_e1_s0.npz mevcutsa features/ gerektirmeden doğrudan yükler.
+    2) Yoksa ve features/{model_key}_224.npy mevcutsa runs.csv'de seçilmiş lambda ile Faz 4'ün
+       standardize_from_train + fit_linear_probe_lbfgs fonksiyonlarıyla yeniden eğitir ve kaydeder.
+    3) İkisi de yoksa hata vermeden açık BİLGİ mesajı için None döndürür.
+    """
+    npz_path = demo_dir / f"lp_{model_key}_e1_s0.npz"
+    beklenen_d = int(FROZEN_MODEL_SPECS[model_key]["feature_dim"])
+
+    if npz_path.is_file():
+        with np.load(npz_path) as arsiv:
+            w_arr = np.array(arsiv["W"], dtype=np.float32, copy=True)
+            b_arr = np.array(arsiv["b"], dtype=np.float32, copy=True)
+            mean_arr = np.array(arsiv["mean"], dtype=np.float32, copy=True)
+            std_arr = np.array(arsiv["std"], dtype=np.float32, copy=True)
+            secilen_lam = float(arsiv["selected_lambda"])
+            kayitli_acc = float(arsiv["recorded_test_acc"])
+            yeniden_acc = float(arsiv["recomputed_test_acc"])
+        assert w_arr.shape == (num_classes, beklenen_d) and b_arr.shape == (num_classes,)
+        assert mean_arr.shape == (beklenen_d,) and std_arr.shape == (beklenen_d,)
+        assert bool(
+            np.isfinite(w_arr).all()
+            and np.isfinite(b_arr).all()
+            and np.isfinite(mean_arr).all()
+            and np.isfinite(std_arr).all()
+        )
+        fark = abs(yeniden_acc - kayitli_acc)
+        if warn_on_mismatch and fark > float(acc_tol):
+            print(
+                f"  UYARI ({model_key} demo LP): yeniden hesaplanan test_acc ({yeniden_acc:.6f}) ile "
+                f"runs.csv test_acc ({kayitli_acc:.6f}) farkı ({fark:.6f}) > {acc_tol}!"
+            )
+        return {
+            "model": model_key,
+            "W": w_arr,
+            "b": b_arr,
+            "mean": mean_arr,
+            "std": std_arr,
+            "selected_lambda": secilen_lam,
+            "recorded_test_acc": kayitli_acc,
+            "recomputed_test_acc": yeniden_acc,
+            "loaded_from_disk": True,
+        }
+
+    matris_yolu = features_dir / f"{model_key}_224.npy" if features_dir is not None else None
+    if (
+        matris_yolu is None
+        or not matris_yolu.is_file()
+        or runs_df is None
+        or index_df is None
+        or not random_splits
+        or random_test_idx is None
+    ):
+        return None
+
+    hedef_rid = make_run_id(model_key, 224, "random", "all", "lp", 0)
+    eslesen = runs_df[runs_df["run_id"].astype(str) == hedef_rid]
+    if len(eslesen) != 1:
+        raise RuntimeError(f"runs.csv içinde demo için beklenen E1 koşusu bulunamadı: {hedef_rid}")
+    kayit = eslesen.iloc[0]
+    secilen_lam = float(kayit["hparam_value"])
+    kayitli_acc = float(kayit["test_acc"])
+
+    cihaz = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ham_mat = np.load(matris_yolu)
+    assert ham_mat.shape[1] == beklenen_d
+    all_labels_np = index_df["label"].to_numpy(dtype=np.int64, copy=True)
+
+    tr_idx = np.asarray(random_splits[0]["train"], dtype=np.int64)
+    te_idx = np.asarray(random_test_idx, dtype=np.int64)
+
+    x_tr = torch.tensor(ham_mat[tr_idx], dtype=torch.float32, device=cihaz)
+    y_tr = torch.tensor(all_labels_np[tr_idx], dtype=torch.long, device=cihaz)
+    x_te = torch.tensor(ham_mat[te_idx], dtype=torch.float32, device=cihaz)
+    y_te_np = all_labels_np[te_idx]
+    del ham_mat
+
+    # Faz 4'teki standardize_from_train ile birebir aynı eğitim kümesi istatistikleri (ddof=0, std=0 -> 1)
+    x_tr_std, _, x_te_std, egitim_ort, guvenli_std = standardize_from_train(x_tr, x_tr[:1], x_te)
+    assert x_te_std is not None
+
+    lp_cikti = fit_linear_probe_lbfgs(
+        x_train_std=x_tr_std,
+        y_train=y_tr,
+        reg_lambda=secilen_lam,
+        num_classes=num_classes,
+        max_iter=LP_MAX_ITER,
+    )
+    w_t = lp_cikti["W"]
+    b_t = lp_cikti["b"]
+    with torch.no_grad():
+        te_logits = x_te_std @ w_t.t() + b_t
+        te_tahmin = te_logits.argmax(dim=1).cpu().numpy()
+    yeniden_acc = float(np.mean(te_tahmin == y_te_np))
+    fark = abs(yeniden_acc - kayitli_acc)
+    if warn_on_mismatch and fark > float(acc_tol):
+        print(
+            f"  UYARI ({model_key} demo LP): yeniden hesaplanan test_acc ({yeniden_acc:.6f}) ile "
+            f"runs.csv test_acc ({kayitli_acc:.6f}) farkı ({fark:.6f}) > {acc_tol}!"
+        )
+
+    w_np = w_t.detach().cpu().numpy().astype(np.float32)
+    b_np = b_t.detach().cpu().numpy().astype(np.float32)
+    mean_np = egitim_ort.squeeze(0).detach().cpu().numpy().astype(np.float32)
+    std_np = guvenli_std.squeeze(0).detach().cpu().numpy().astype(np.float32)
+
+    demo_dir.mkdir(parents=True, exist_ok=True)
+    gecici_npz = npz_path.with_name(npz_path.name + ".tmp")
+    with gecici_npz.open("wb") as f_out:
+        np.savez(
+            f_out,
+            W=w_np,
+            b=b_np,
+            mean=mean_np,
+            std=std_np,
+            selected_lambda=np.float64(secilen_lam),
+            recorded_test_acc=np.float64(kayitli_acc),
+            recomputed_test_acc=np.float64(yeniden_acc),
+        )
+    os.replace(gecici_npz, npz_path)
+
+    return {
+        "model": model_key,
+        "W": w_np,
+        "b": b_np,
+        "mean": mean_np,
+        "std": std_np,
+        "selected_lambda": secilen_lam,
+        "recorded_test_acc": kayitli_acc,
+        "recomputed_test_acc": yeniden_acc,
+        "loaded_from_disk": False,
+    }
+
+
+def predict_demo_lp_probs(feature_1d: np.ndarray, head_dict: Mapping[str, Any]) -> np.ndarray:
+    """Tek bir görüntünün (D,) öznitelik vektöründen E1 LP softmax sınıf olasılıklarını (C,) float32 hesaplar."""
+    x = np.asarray(feature_1d, dtype=np.float64).ravel()
+    mean = np.asarray(head_dict["mean"], dtype=np.float64).ravel()
+    std = np.asarray(head_dict["std"], dtype=np.float64).ravel()
+    w_mat = np.asarray(head_dict["W"], dtype=np.float64)
+    b_vec = np.asarray(head_dict["b"], dtype=np.float64).ravel()
+    assert x.shape == mean.shape == std.shape and w_mat.shape[1] == len(x)
+
+    x_std = (x - mean) / std
+    logits = w_mat @ x_std + b_vec
+    logits = logits - float(np.max(logits))
+    exp_l = np.exp(logits)
+    probs = exp_l / float(np.sum(exp_l))
+    return probs.astype(np.float32)
+
+
+def check_demo_feature_consistency(
+    feature_1d: np.ndarray,
+    model_key: str,
+    index: int,
+    features_dir: Path | None,
+    cos_tol: float = DEMO_FEATURE_COS_TOL,
+    verbose: bool = True,
+) -> dict[str, Any] | None:
+    """
+    Demo hattında tek görüntüden (batch=1) çıkarılan öznitelik vektörünü Faz 2'nin kaydettiği
+    features/{model}_224.npy matrisinin ilgili satırıyla karşılaştırır (PROTOCOL.md 9 v1.8).
+    Batch boyutu farkından (64 -> 1) kaynaklı küçük fp32 farkları beklendiği için eşitlik değil
+    kosinüs benzerliği eşiği kullanılır: cos < cos_tol ise UYARI basılır, demo durdurulmaz.
+    Matris diskte yoksa kontrol atlanır ve None döndürülür.
+    """
+    if features_dir is None:
+        return None
+    matris_yolu = Path(features_dir) / f"{model_key}_224.npy"
+    if not matris_yolu.is_file():
+        return None
+
+    arr = np.load(matris_yolu, mmap_mode="r")
+    try:
+        assert 0 <= int(index) < arr.shape[0], f"Geçersiz kanonik indeks: {index}"
+        kayitli = np.array(arr[int(index)], dtype=np.float64, copy=True)
+    finally:
+        if getattr(arr, "_mmap", None) is not None:
+            arr._mmap.close()
+
+    demo_vec = np.asarray(feature_1d, dtype=np.float64).ravel()
+    assert demo_vec.shape == kayitli.shape, (
+        f"{model_key} demo öznitelik boyutu ({demo_vec.shape}) Faz 2 matrisiyle ({kayitli.shape}) uyuşmuyor!"
+    )
+    norm_carpim = float(np.linalg.norm(demo_vec) * np.linalg.norm(kayitli))
+    cos_benzerlik = float(np.dot(demo_vec, kayitli) / norm_carpim) if norm_carpim > 0.0 else 0.0
+    maks_fark = float(np.max(np.abs(demo_vec - kayitli)))
+    tutarli = bool(cos_benzerlik >= float(cos_tol))
+
+    if verbose:
+        etiket = MODEL_DISPLAY_NAMES.get(model_key, model_key)
+        if tutarli:
+            print(
+                f"  {etiket}: Demo özniteliği Faz 2 ile tutarlı "
+                f"(cos={cos_benzerlik:.6f}, maks |Δ|={maks_fark:.3e})"
+            )
+        else:
+            print(
+                f"  UYARI ({etiket}): Demo özniteliği Faz 2 matrisindeki satırla tutarsız! "
+                f"cos={cos_benzerlik:.6f} < {cos_tol} (maks |Δ|={maks_fark:.3e}); "
+                f"ön işleme/model sürümü farkı olabilir. Demo devam ediyor."
+            )
+    return {
+        "model": model_key,
+        "index": int(index),
+        "cosine": cos_benzerlik,
+        "max_abs_diff": maks_fark,
+        "consistent": tutarli,
+    }
+
 # %% [markdown]
 # ## 5. Eğitim
 #
-# Bu bölümde **Faz 3 — ResNet-18 tam ince ayar (baseline)** deneyinin 25 koşusu (`K ∈ {"all", "1", "5", "10", "100"}` × `seed ∈ {0..4}`, yalnızca rastgele bölme ve `224×224` çözünürlük) koşu bazlı devam ettirme (resume) desteğiyle çalıştırılır:
-# - `results/complexity.csv` tablosuna Faz 2 satırları korunarak `resnet18` (`224` px) satırı eklenir.
-# - `27000×224×224×3` `uint8` görüntüler çalışma süresince bir kez RAM'de hazırlanır; her koşu bittiği anda `predictions/{run_id}.npy` → `resnet_history.csv` → `runs.csv` sırasıyla atomik olarak diske yazılır.
-# - Tam veri koşuları tamamlandığında 5 tohum ortalaması ± 1 std öğrenme eğrileri `figures/resnet_ogrenme_egrileri.png` olarak kaydedilir.
+# Bu bölümde protokolün deney matrisindeki (**E1–E4**, `PROTOCOL.md` Bölüm 7) toplam **605 benzersiz koşu** paylaşılan koşullar tekrar çalıştırılmadan yürütülür. İlk hücrede (**Faz 3**) ResNet-18 temel çizgi modelinin 25 ince ayar koşusu (`K ∈ {1, 5, 10, 100, all}` × `seed 0..4`, `224 px`, rastgele bölme), karmaşıklık kaydı ve öğrenme eğrisi üretilir (`PROTOCOL.md` Bölüm 6, 9 ve 10). İkinci hücrede (**Faz 4**) yedi öznitelik matrisi üzerinden 580 dondurulmuş sınıflandırıcı koşusu (`LP` ve `kNN` × `seed 0..9`) çalıştırılır ve `224 px` E1 `seed 0` eğitim/çıkarım süreleri `results/complexity.csv` tablosuna işlenir (`PROTOCOL.md` Bölüm 5, 10 ve 12). Her iki aşamada da `runs.csv` en son yazıldığı için yarıda kalan bir çalışma yalnızca eksik koşuları tamamlar.
 
 # %%
 # 5.1 ResNet-18 baseline 25 koşunun çalıştırılması, karmaşıklık kaydı ve öğrenme eğrileri (PROTOCOL.md 6, 9, 10, 12)
@@ -4689,28 +5034,22 @@ if LP_CONVERGENCE_DF is not None and len(LP_CONVERGENCE_DF) > 0:
 if ALL_RUNS_DF is not None:
     _dondurulmus_df = ALL_RUNS_DF[ALL_RUNS_DF["model"] != RESNET_MODEL_KEY].copy()
     if len(_dondurulmus_df) > 0:
-        _shots_sira = {"1": 1, "5": 2, "10": 3, "100": 4, "all": 5}
-        _faz4_ozet = (
-            _dondurulmus_df.groupby(
-                ["experiment", "split", "model", "resolution", "shots", "classifier"],
-                as_index=False,
-            )
+        _faz4_kompakt = (
+            _dondurulmus_df.groupby(["experiment", "classifier"], as_index=False)
             .agg(
-                kosu_sayisi=("seed", "count"),
-                test_acc_ort=("test_acc", "mean"),
-                test_acc_std=(
-                    "test_acc",
-                    lambda s: float(np.std(s, ddof=1)) if len(s) > 1 else 0.0,
-                ),
+                kosu_sayisi=("run_id", "count"),
+                kosul_sayisi=("shots", lambda s: int(len(s) // 10)),
+                min_test_acc=("test_acc", "min"),
+                ort_test_acc=("test_acc", "mean"),
+                maks_test_acc=("test_acc", "max"),
             )
+            .sort_values(["experiment", "classifier"], kind="mergesort")
         )
-        _faz4_ozet["_s_ord"] = _faz4_ozet["shots"].map(_shots_sira).fillna(99)
-        _faz4_ozet = _faz4_ozet.sort_values(
-            ["experiment", "split", "model", "resolution", "_s_ord", "classifier"],
-            kind="mergesort",
-        ).drop(columns=["_s_ord"])
-        print("\n=== Faz 4 Dondurulmuş Öznitelik Deneyleri Özeti (Bilgi Amaçlı) ===")
-        print(_faz4_ozet.to_string(index=False))
+        print(
+            f"\n=== Faz 4 Dondurulmuş Öznitelik Koşuları Kompakt Özeti "
+            f"(Toplam {len(_dondurulmus_df)} koşu; tam koşul tablosu: results/summary.csv) ==="
+        )
+        print(_faz4_kompakt.to_string(index=False))
 
 if FROZEN_EXP_READY and COMPLEXITY_CSV_PATH.is_file():
     print("\n=== Güncellenmiş Karmaşıklık Tablosu (results/complexity.csv) ===")
@@ -4719,10 +5058,7 @@ if FROZEN_EXP_READY and COMPLEXITY_CSV_PATH.is_file():
 # %% [markdown]
 # ## 6. Değerlendirme
 #
-# Bu bölümde mevcut `605` koşunun (`25` ResNet-18 + `580` dondurulmuş öznitelik koşusu) sonuçları yeniden eğitim yapılmadan analiz edilir (`PROTOCOL.md` Bölüm 8, 9 ve 12, `v1.7`):
-# - **Koşul bazlı özet ve sınıf bazlı recall:** `experiment` etiketine değil koşul sütunlarına (`split, resolution, shots, model, classifier`) göre `results/summary.csv` ve E1 (`random, 224 px, shots="all"`) için `results/per_class_recall.csv` oluşturulur (`[0, 1]` oran ölçeğinde, `ddof = 1`).
-# - **İki düzeyli eşleştirilmiş bootstrap (`B = 10.000`, `seed = 12345`):** Her karşılaştırma kendi `np.random.default_rng(12345)` akışıyla ve `1000`'lik blok çekim sırasıyla (`S* → T*`, `H₃`'te `S* → T*_random → T*_geo`) vektörel olarak hesaplanır; `results/bootstrap.csv` ve birincil hipotez kararlarını içeren `results/hypothesis_decisions.csv` kaydedilir.
-# - **Değerlendirme görselleri (`%` ölçeğinde, Okabe–Ito sabit model paletiyle):** Few-shot eğrisi (`figures/fewshot_egrisi.png`), `SAT − Web` fark grafiği (`figures/sat_web_farki.png`), E1 normalize karışıklık matrisleri (`figures/karisiklik_matrisleri.png`), `224 px` L2-normalize test öznitelikleri üzerinde t-SNE (`figures/tsne_oznitelik_uzayi.png`) ve 10 sınıf temsilcisi görüntüde DINOv3 Patch-PCA haritaları (`figures/patch_pca_haritalari.png`) üretilir.
+# Bu bölümde mevcut `605` koşunun sonuçları hiçbir modeli yeniden eğitmeden istatistiksel ve görsel olarak değerlendirilir (`PROTOCOL.md` Bölüm 8 ve 9, `v1.8`). Önce `experiment` etiketine bakılmaksızın koşul sütunlarına (`split, resolution, shots, model, classifier`) göre `results/summary.csv` (`63` koşul, `ddof = 1`) ve E1 sınıf bazlı recall tablosu `results/per_class_recall.csv` üretilir (`PROTOCOL.md` Bölüm 8.1 ve 12). Ardından hem tohum hem sonlu test kümesi belirsizliğini hesaba katan `B = 10.000` tekrarlı **iki düzeyli eşleştirilmiş bootstrap** ile birincil hipotezler (`H₁, H₂, H₃`) ve keşifsel karşılaştırmalar test edilerek `results/bootstrap.csv` ve `results/hypothesis_decisions.csv` kaydedilir (`PROTOCOL.md` Bölüm 8.2–8.3). Son olarak few-shot eğrisi, `SAT − Web` fark grafiği, normalize karışıklık matrisleri, L2-normalize test özniteliklerinde t-SNE ve 10 sınıf temsilcisinde DINOv3 Patch-PCA haritaları çizilir ve veriden okunan **Ana Bulgular Özeti** raporlanır.
 
 # %%
 # 6.1 Özet tablolar, tahmin yükleme ve vektörel iki düzeyli eşleştirilmiş bootstrap tanımları (PROTOCOL.md 8.1-8.3, 12 v1.7)
@@ -6468,10 +6804,153 @@ if INDEX_DF is not None and RANDOM_TEST_IDX is not None:
         is_kaggle=IS_KAGGLE,
     )
 
+# %%
+# 6.5 Veriden okunan Ana Bulgular Özeti (sabit sayı içermez; summary.csv, hypothesis_decisions.csv ve bootstrap.csv üzerinden)
+
+
+def summarize_key_findings_from_results(
+    summary_df: pd.DataFrame,
+    decisions_df: pd.DataFrame,
+    bootstrap_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """
+    Sonuç tablolarından hiçbir sabit sayı varsaymadan ana bulguları derler ve yapılandırılmış sözlük döndürür:
+    1) E1 (random, 224 px, shots='all') 4 modelin birincil sınıflandırıcı doğruluk ve Macro-F1 özeti,
+    2) K=1 ve K=all düzeylerinde DINOv3-SAT - DINOv3-Web (LP) farkı ve %95 GA,
+    3) Birincil hipotez kararları (H1, H2, H3-SAT, H3-Web, H3-CLIP).
+    """
+    e1_secim = [
+        ("dinov3_sat", "lp"),
+        ("dinov3_web", "lp"),
+        ("clip", "lp"),
+        ("resnet18", "finetune"),
+    ]
+    e1_satirlar: list[dict[str, Any]] = []
+    for m_adi, clf_adi in e1_secim:
+        alt = summary_df[
+            (summary_df["split"] == "random")
+            & (summary_df["resolution"].astype(int) == 224)
+            & (summary_df["shots"].astype(str) == "all")
+            & (summary_df["model"] == m_adi)
+            & (summary_df["classifier"] == clf_adi)
+        ]
+        assert len(alt) == 1, f"E1 özet satırı bulunamadı: {m_adi}, {clf_adi}"
+        r = alt.iloc[0]
+        e1_satirlar.append(
+            {
+                "model": m_adi,
+                "model_display": MODEL_DISPLAY_NAMES[m_adi],
+                "classifier": clf_adi,
+                "n_runs": int(r["n_runs"]),
+                "test_acc_mean": float(r["test_acc_mean"]),
+                "test_acc_std": float(r["test_acc_std"]),
+                "test_macro_f1_mean": float(r["test_macro_f1_mean"]),
+                "test_macro_f1_std": float(r["test_macro_f1_std"]),
+            }
+        )
+    e1_tablo = pd.DataFrame(e1_satirlar)
+
+    boot_by_id = {str(r["comparison_id"]): r for r in bootstrap_df.to_dict(orient="records")}
+    k1_kayit = boot_by_id["E2_sat_vs_web_r224_random_k1_lp_test_acc"]
+    kall_kayit = boot_by_id["H1_sat_vs_web_r224_random_kall_lp_test_acc"]
+    h2_kayit = boot_by_id["H2_delta_k1_minus_kall_r224_random_lp_test_acc"]
+
+    karar_listesi = [
+        {
+            "hypothesis": str(r["hypothesis"]),
+            "observed_diff": float(r["observed_diff"]),
+            "ci_low": float(r["ci_low"]),
+            "ci_high": float(r["ci_high"]),
+            "positive_seeds": int(r["positive_seeds"]),
+            "n_seeds": int(r["n_seeds"]),
+            "decision": str(r["decision"]),
+        }
+        for r in decisions_df.to_dict(orient="records")
+    ]
+
+    return {
+        "e1_models": e1_tablo,
+        "decisions": pd.DataFrame(karar_listesi),
+        "delta_k1_lp": {
+            "observed_diff": float(k1_kayit["observed_diff"]),
+            "ci_low": float(k1_kayit["ci_low"]),
+            "ci_high": float(k1_kayit["ci_high"]),
+        },
+        "delta_all_lp": {
+            "observed_diff": float(kall_kayit["observed_diff"]),
+            "ci_low": float(kall_kayit["ci_low"]),
+            "ci_high": float(kall_kayit["ci_high"]),
+        },
+        "h2_diff_of_diffs_lp": {
+            "observed_diff": float(h2_kayit["observed_diff"]),
+            "ci_low": float(h2_kayit["ci_low"]),
+            "ci_high": float(h2_kayit["ci_high"]),
+        },
+    }
+
+
+KEY_FINDINGS_SUMMARY: dict[str, Any] | None = None
+
+if (
+    SUMMARY_DF is not None
+    and HYPOTHESIS_DECISIONS_DF is not None
+    and BOOTSTRAP_DF is not None
+):
+    KEY_FINDINGS_SUMMARY = summarize_key_findings_from_results(
+        summary_df=SUMMARY_DF,
+        decisions_df=HYPOTHESIS_DECISIONS_DF,
+        bootstrap_df=BOOTSTRAP_DF,
+    )
+    print("=== ANA BULGULAR ÖZETİ (Veriden Otomatik Derlenmiştir) ===")
+    _e1_goster = KEY_FINDINGS_SUMMARY["e1_models"].copy()
+    _e1_goster["Doğruluk (%)"] = _e1_goster.apply(
+        lambda r: f"{r['test_acc_mean'] * 100.0:.2f} ± {r['test_acc_std'] * 100.0:.2f}",
+        axis=1,
+    )
+    _e1_goster["Macro-F1 (%)"] = _e1_goster.apply(
+        lambda r: f"{r['test_macro_f1_mean'] * 100.0:.2f} ± {r['test_macro_f1_std'] * 100.0:.2f}",
+        axis=1,
+    )
+    print("\n[1] E1 Ana Deney (Rastgele Bölme, 224×224, Tüm Eğitim Verisi):")
+    print(
+        _e1_goster[["model_display", "classifier", "n_runs", "Doğruluk (%)", "Macro-F1 (%)"]].to_string(
+            index=False
+        )
+    )
+
+    _dk1 = KEY_FINDINGS_SUMMARY["delta_k1_lp"]
+    _dall = KEY_FINDINGS_SUMMARY["delta_all_lp"]
+    _dh2 = KEY_FINDINGS_SUMMARY["h2_diff_of_diffs_lp"]
+    print(
+        "\n[2] Etiket Düzeyine Göre DINOv3-SAT − DINOv3-Web Farkı (Linear Probe, Yüzde Puan):\n"
+        f"  K = 1    : {_dk1['observed_diff'] * 100.0:+.2f} yp "
+        f"(%95 GA: [{_dk1['ci_low'] * 100.0:+.2f}, {_dk1['ci_high'] * 100.0:+.2f}])\n"
+        f"  K = Tümü : {_dall['observed_diff'] * 100.0:+.2f} yp "
+        f"(%95 GA: [{_dall['ci_low'] * 100.0:+.2f}, {_dall['ci_high'] * 100.0:+.2f}])\n"
+        f"  Δ(K=1) − Δ(Tümü) [H2]: {_dh2['observed_diff'] * 100.0:+.2f} yp "
+        f"(%95 GA: [{_dh2['ci_low'] * 100.0:+.2f}, {_dh2['ci_high'] * 100.0:+.2f}])"
+    )
+
+    _karar_g = KEY_FINDINGS_SUMMARY["decisions"].copy()
+    _karar_g["Fark (yp)"] = _karar_g["observed_diff"].map(lambda v: f"{v * 100.0:+.3f}")
+    _karar_g["%95 GA (yp)"] = _karar_g.apply(
+        lambda r: f"[{r['ci_low'] * 100.0:+.3f}, {r['ci_high'] * 100.0:+.3f}]",
+        axis=1,
+    )
+    _karar_g["Pozitif Tohum"] = (
+        _karar_g["positive_seeds"].astype(str) + "/" + _karar_g["n_seeds"].astype(str)
+    )
+    print("\n[3] Birincil Hipotez Kararları:")
+    print(
+        _karar_g[["hypothesis", "Fark (yp)", "%95 GA (yp)", "Pozitif Tohum", "decision"]].to_string(
+            index=False
+        )
+    )
+
 # %% [markdown]
 # ## 7. Ablasyon
 #
-# Bu bölümde giriş çözünürlüğünün (**E3:** `64 / 128 / 224 px`) ve veri bölme stratejisinin (**E4:** `rastgele` vs. `coğrafi` blok bölmesi) test doğruluğu üzerindeki etkileri görselleştirilir; ardından `H₃` bulgusunu açıklamak üzere test görüntülerinin `eğitim ∪ doğrulama` kümesindeki en yakın komşuya küresel büyük daire (Haversine) mesafesi **betimsel ek analiz** olarak incelenir (`PROTOCOL.md` Bölüm 8.4 ve 9, `v1.7`).
+# Bu bölümde uydu ön eğitim verisi (`SAT-493M`, `~0,6 m/piksel`) ile EuroSAT (`Sentinel-2`, `10 m/piksel`) arasındaki ölçek farkının etkisini incelemek üzere giriş çözünürlüğü (**E3:** `64 / 128 / 224 px`) ablasyonu görselleştirilir (`PROTOCOL.md` Bölüm 2, 7 ve 9). Ardından standart rastgele bölme ile `0,5°` coğrafi blok bölmesi (**E4 / H₃**) arasındaki doğruluk değişimi `DINOv3-SAT`, `DINOv3-Web` ve `CLIP ViT-L/14` modelleri üzerinde karşılaştırılır. `H₃` kapsamında gözlenen performans düşüşünün mekanizmasını açıklamak için her test görüntüsünün `eğitim ∪ doğrulama` kümesindeki en yakın görüntüye küresel büyük daire (Haversine, `R = 6371,0 km`) mesafesi **betimsel ek analiz** olarak hesaplanır (`PROTOCOL.md` Bölüm 8.4). Bu ek analiz hipotez karar kuralını etkilemez; rastgele bölmedeki `< 1 km` yakın komşu yoğunluğunu nicel olarak ortaya koyar.
 
 # %%
 # 7.1 Çözünürlük (E3) ve bölme (E4) ablasyon görselleri (PROTOCOL.md 7, 9 v1.7)
@@ -6922,9 +7401,7 @@ if (
 # %% [markdown]
 # ## 8. Başarısızlık analizi
 #
-# `PROTOCOL.md` Bölüm 9 (`v1.7`) uyarınca **E1 (`random`, `224 px`, `shots="all"`), Linear Probe (`lp`), `seed 0`** koşulu üzerinde iki tamamlayıcı hata incelemesi yapılır:
-# 1. **DINOv3-SAT en yüksek olasılıklı 5 yanlış tahmin:** Yanlış sınıflandırılan test görüntüleri tahmin olasılığına göre azalan (eşitlikte kanonik indeks artan) sırada sıralanarak ilk 5 örnek `results/failure_top5_sat.csv` ve `figures/basarisizlik_sat_en_yuksek_guvenli_5.png` dosyalarına kaydedilir.
-# 2. **DINOv3-SAT ve DINOv3-Web anlaşmazlık analizi:** `SAT yanlış / Web doğru` ile `SAT doğru / Web yanlış` kümelerinin toplam sayıları raporlanır; her iki kümeden **yanılan modelin tahmin olasılığı en yüksek 3 örnek** (eşitlikte küçük kanonik indeks) seçilerek `results/failure_sat_vs_web.csv` ve `figures/basarisizlik_sat_web_karsilastirma.png` üretilir.
+# Sayısal metriklerin ötesinde modellerin hangi arazi örtüsü sınırlarında yanıldığını görmek amacıyla **E1 (`random`, `224 px`, `shots="all"`), Linear Probe (`lp`), `seed 0`** koşulu üzerinde niteliksel hata analizi yapılır (`PROTOCOL.md` Bölüm 9 ve 12, `v1.8`). İlk adımda **DINOv3-SAT** modelinin yanlış sınıflandırdığı test görüntüleri tahmin olasılığına göre azalan (eşitlikte kanonik indeks artan) sırada sıralanarak en yüksek güvenli 5 hata `results/failure_top5_sat.csv` ve `figures/basarisizlik_sat_en_yuksek_guvenli_5.png` dosyalarına kaydedilir. İkinci adımda `DINOv3-SAT` ve `DINOv3-Web` tahminleri arasındaki `2×2` mutabakat dağılımı çıkarılır; `SAT yanlış / Web doğru` ile `SAT doğru / Web yanlış` kümelerinden **yanılan modelin tahmin olasılığı en yüksek 3'er örnek** simetrik biçimde seçilerek `results/failure_sat_vs_web.csv` ve `figures/basarisizlik_sat_web_karsilastirma.png` üretilir. Bu inceleme iki ön eğitim alanının hangi görsel dokularda birbirinden ayrıştığını somut örneklerle gösterir.
 
 # %%
 # 8.1 E1, LP, seed 0 başarısızlık tabloları ve görselleri (PROTOCOL.md 9, 12 v1.7)
@@ -7239,13 +7716,7 @@ if PHASE5_INPUTS_READY and INDEX_DF is not None and RANDOM_TEST_IDX is not None:
 # %% [markdown]
 # ## 9. Birim testleri
 #
-# Bu bölüm altı katmanlı doğrulama yapar:
-# 1. **Sentetik birim testleri (Grup 1–25):** Dosya veya GPU gerektirmeyen saf veri, bölme, coğrafi bloklama, few-shot, ön işleme, DINOv3 token havuzlama, öznitelik önbellek akışı, ResNet-18, Faz 4 sınıflandırıcıları ve Faz 5 analiz fonksiyonları (bootstrap `[0, 0]` ve tekrar üretilebilirlik, vektörel vs. naif bootstrap birebir eşitliği, `H₃` bağımsız `T*` örneklemesi, analitik Haversine mesafesi, Patch-PCA `(14, 14, 3)` şekil ve `[0, 1]` aralığı) testlerini her ortamda `assert` ile doğrular.
-# 2. **Gerçek veri protokol testleri (`PROTOCOL.md` Bölüm 11, madde 1–6):** `splits/` dosyaları mevcutsa veri ve bölme kurallarını gerçek çıktılar üzerinde denetler.
-# 3. **Öznitelik ve model protokol testleri (`PROTOCOL.md` Bölüm 11, madde 7–10):** 7 öznitelik matrisi ve `results/model_checks.json` mevcutsa matris şekillerini, sonluluğu, determinizmi, DINOv3 parametre eşitliğini ve processor normalizasyon eşleşmesini doğrular.
-# 4. **ResNet-18 gerçek çıktı bütünlük testleri:** 25 koşunun tamamı mevcutsa `runs.csv`, `resnet_history.csv`, `predictions/resnet18_*.npy`, `complexity.csv` ve `resnet_ogrenme_egrileri.png` dosyalarını `assert` ile denetler.
-# 5. **Faz 4 E1–E4 gerçek çıktı bütünlük testleri:** 580 koşunun tamamı mevcutsa `runs.csv`, `lp_convergence.csv`, `predictions/*.npy` ve `complexity.csv` 224 px süre sütunlarını `assert` ile denetler.
-# 6. **Faz 5 değerlendirme, istatistik ve analiz gerçek çıktı testleri:** `summary.csv` bağımsız hesap eşleşmesi, `predictions/*.npy` → `runs.csv` metrik eşleşmesi, karışıklık matrisi köşegeni ↔ `per_class_recall.csv` eşleşmesi, `bootstrap.csv` / `hypothesis_decisions.csv` şema ve aralık kuralları, mekânsal yakınlık ve başarısızlık tabloları ile üretilen PNG görsellerini `assert` ile denetler.
+# Veri sızıntısını, şekil/normalizasyon hatalarını ve istatistiksel hesaplama sapmalarını otomatik yakalamak amacıyla bu bölümde `PROTOCOL.md` Bölüm 11 kapsamındaki bütün doğrulamalar `assert` ifadeleriyle çalıştırılır. İlk hücre (**`9.1`**) GPU, ağ bağlantısı veya büyük veri dosyası gerektirmeden her ortamda çalışan **30 grupluk sentetik birim testini** (veri bölmeleri, ön işleme, token havuzlama, ResNet-18, L-BFGS/kNN, vektörel bootstrap, Haversine, Patch-PCA, Demo LP kaydet-yükle döngüsü, keyfi boyutlu demo görüntüsü, ortam kaydı şeması ve demo özniteliği ↔ Faz 2 kosinüs tutarlılık eşiği) yürütür. İkinci hücre (**`9.2`**) diskte mevcut olan gerçek Faz 1–6 çıktılarının (`splits/`, `features/`, `runs.csv`, `predictions/`, `summary.csv`, `bootstrap.csv`, `hypothesis_decisions.csv`, `environment.json` ve varsa `results/demo/*.npz`) protokol değişmezlerine tam uyumunu denetler. Herhangi bir koşul ihlal edildiğinde sessizce devam edilmez; çalışma açık bir doğrulama hatasıyla durur (`PROTOCOL.md` Bölüm 0.2).
 
 # %%
 # 9.1 Sentetik veri ve ön işleme birim testleri (GPU ve ham veri olmadan her ortamda çalışır)
@@ -8415,8 +8886,216 @@ def run_synthetic_unit_tests() -> None:
     pca_sabit = compute_patch_pca_rgb_map(sabit_patch, grid_size=14)
     assert pca_sabit.shape == (14, 14, 3) and np.all(pca_sabit == 0.0)
 
+    # 26) Demo LP yeniden eğitimi: kaydet -> features/ olmadan yükle -> tahmin olasılıkları eşleşmesi (PROTOCOL.md 9 v1.8)
+    with tempfile.TemporaryDirectory() as demo_tmp_str:
+        demo_tmp = Path(demo_tmp_str)
+        demo_feat_dir = demo_tmp / "features"
+        demo_out_dir = demo_tmp / "demo"
+        demo_feat_dir.mkdir(parents=True, exist_ok=True)
+
+        # Hem .npz hem features/ yokken hata vermeden None döndürmeli
+        bos_baslik = fit_or_load_demo_lp_head(
+            model_key="clip",
+            demo_dir=demo_out_dir,
+            features_dir=demo_tmp / "olmayan_features",
+        )
+        assert bos_baslik is None
+
+        rng_demo = np.random.default_rng(77)
+        n_demo_ornek = 50
+        d_clip = int(FROZEN_MODEL_SPECS["clip"]["feature_dim"])  # 1024
+        x_demo_mat = rng_demo.normal(size=(n_demo_ornek, d_clip)).astype(np.float32)
+        y_demo_lbl = np.arange(n_demo_ornek, dtype=np.int64) % 10
+        np.save(demo_feat_dir / "clip_224.npy", x_demo_mat)
+
+        demo_tr_idx = np.arange(0, 40, dtype=np.int64)
+        demo_te_idx = np.arange(40, 50, dtype=np.int64)
+        # Referans LP, fit_or_load_demo_lp_head ile aynı cihazda eğitilir (CPU/GPU farki olasılıkları saptırır)
+        ref_cihaz = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        x_tr_t = torch.tensor(x_demo_mat[demo_tr_idx], dtype=torch.float32, device=ref_cihaz)
+        y_tr_t = torch.tensor(y_demo_lbl[demo_tr_idx], dtype=torch.long, device=ref_cihaz)
+        x_te_t = torch.tensor(x_demo_mat[demo_te_idx], dtype=torch.float32, device=ref_cihaz)
+        x_tr_s, _, x_te_s, _, _ = standardize_from_train(x_tr_t, x_tr_t[:1], x_te_t)
+        assert x_te_s is not None
+        ref_lp = fit_linear_probe_lbfgs(x_tr_s, y_tr_t, reg_lambda=1e-2, num_classes=10, max_iter=LP_MAX_ITER)
+        with torch.no_grad():
+            ref_logits = x_te_s @ ref_lp["W"].t() + ref_lp["b"]
+            ref_probs = torch.softmax(ref_logits, dim=-1).cpu().numpy()
+            ref_acc = float(np.mean(ref_logits.argmax(dim=1).cpu().numpy() == y_demo_lbl[demo_te_idx]))
+
+        demo_rid = make_run_id("clip", 224, "random", "all", "lp", 0)
+        demo_runs_df = pd.DataFrame(
+            [
+                {
+                    "run_id": demo_rid,
+                    "experiment": "E1",
+                    "split": "random",
+                    "model": "clip",
+                    "resolution": 224,
+                    "shots": "all",
+                    "classifier": "lp",
+                    "seed": 0,
+                    "hparam_name": "lambda",
+                    "hparam_value": 1e-2,
+                    "n_train": 40,
+                    "feature_dim": d_clip,
+                    "val_acc": ref_acc,
+                    "test_acc": ref_acc,
+                    "test_macro_f1": ref_acc,
+                    "train_time_s": 0.1,
+                    "infer_time_s": 0.01,
+                    "converged": True,
+                }
+            ],
+            columns=RUNS_COLUMNS,
+        )
+        demo_idx_df = pd.DataFrame(
+            {"index": np.arange(n_demo_ornek), "label": y_demo_lbl, "filename": [f"f_{i}.jpg" for i in range(n_demo_ornek)], "class_name": [CLASS_NAMES[c] for c in y_demo_lbl]}
+        )
+
+        baslik_egitilen = fit_or_load_demo_lp_head(
+            model_key="clip",
+            demo_dir=demo_out_dir,
+            features_dir=demo_feat_dir,
+            runs_df=demo_runs_df,
+            index_df=demo_idx_df,
+            random_splits={0: {"train": demo_tr_idx, "val": demo_te_idx}},
+            random_test_idx=demo_te_idx,
+            warn_on_mismatch=False,
+        )
+        assert baslik_egitilen is not None and baslik_egitilen["loaded_from_disk"] is False
+        assert abs(baslik_egitilen["recomputed_test_acc"] - ref_acc) <= 1e-12
+
+        # features_dir=None verilerek yalnızca .npz dosyasından geri yükleme testi
+        baslik_yuklenen = fit_or_load_demo_lp_head(
+            model_key="clip",
+            demo_dir=demo_out_dir,
+            features_dir=None,
+            warn_on_mismatch=False,
+        )
+        assert baslik_yuklenen is not None and baslik_yuklenen["loaded_from_disk"] is True
+        p_egit = predict_demo_lp_probs(x_demo_mat[demo_te_idx[0]], baslik_egitilen)
+        p_yukle = predict_demo_lp_probs(x_demo_mat[demo_te_idx[0]], baslik_yuklenen)
+        assert np.allclose(p_egit, p_yukle, atol=1e-6)
+        assert np.allclose(p_yukle, ref_probs[0], atol=1e-5)
+        assert abs(float(p_yukle.sum()) - 1.0) <= 1e-5
+
+    # 27) DEMO_IMAGE_PATH keyfi boyutlu görüntünün (100x80 ve 40x50) 64x64 -> 224x224 hattından geçişi
+    with tempfile.TemporaryDirectory() as img_tmp_str:
+        img_tmp = Path(img_tmp_str)
+        for gen, yuk in [(100, 80), (40, 50)]:
+            rastgele_piksel = rng_b_test.integers(0, 256, size=(yuk, gen, 3), dtype=np.uint8)
+            gecici_gorsel = img_tmp / f"ornek_{gen}x{yuk}.png"
+            Image.fromarray(rastgele_piksel, mode="RGB").save(gecici_gorsel)
+
+            arr64_u8, meta_bilgi = prepare_demo_rgb64_uint8(image_path=gecici_gorsel)
+            assert arr64_u8 is not None and arr64_u8.shape == (64, 64, 3) and arr64_u8.dtype == np.uint8
+            assert meta_bilgi["original_size"] == (gen, yuk) and meta_bilgi["source"] == "custom_file"
+
+            x224_t = preprocess_rgb_batch(
+                arr64_u8[None, ...],
+                resolution=224,
+                mean=MODEL_NORMALIZATION["dinov3_sat"]["mean"],
+                std=MODEL_NORMALIZATION["dinov3_sat"]["std"],
+            )
+            assert x224_t.shape == (1, 3, 224, 224) and x224_t.dtype == torch.float32
+            assert bool(torch.isfinite(x224_t).all())
+
+        # random_test dışındaki indeksin reddedildiğini doğrula
+        hatali_indeks_yakalandi = False
+        try:
+            prepare_demo_rgb64_uint8(
+                index=3,
+                image_path=None,
+                rgb_uint8=None,
+                random_test_idx=np.array([10, 20, 30], dtype=np.int64),
+            )
+        except AssertionError:
+            hatali_indeks_yakalandi = True
+        assert hatali_indeks_yakalandi, "random_test dışındaki demo indeksi reddedilmedi!"
+
+    # 28) environment.json ortam kaydı şema ve gizlilik kontrolü
+    with tempfile.TemporaryDirectory() as env_tmp_str:
+        env_yol = Path(env_tmp_str) / "environment.json"
+        yazilan_env = save_environment_record(ENV_INFO, env_yol, protocol_version="v1.8", is_kaggle=False)
+        okunan_env = json.loads(env_yol.read_text(encoding="utf-8"))
+        zorunlu_env_anahtarlari = {
+            "protocol_version",
+            "is_kaggle",
+            "generated_at_utc",
+            "python",
+            "torch",
+            "torchvision",
+            "transformers",
+            "numpy",
+            "scikit_learn",
+            "pandas",
+            "cuda_available",
+            "cuda_version",
+            "gpu_name",
+        }
+        assert zorunlu_env_anahtarlari.issubset(set(okunan_env.keys()))
+        assert yazilan_env["protocol_version"] == "v1.8"
+        assert all("token" not in k.lower() and "secret" not in k.lower() for k in okunan_env.keys())
+
+    # 29) Ana bulgular özeti fonksiyonu (summarize_key_findings_from_results) tutarlılık testi
+    sentetik_sum = pd.DataFrame(
+        [
+            {"split": "random", "resolution": 224, "shots": "all", "model": "dinov3_sat", "classifier": "lp", "n_runs": 10, "val_acc_mean": 0.98, "val_acc_std": 0.001, "test_acc_mean": 0.978, "test_acc_std": 0.001, "test_macro_f1_mean": 0.977, "test_macro_f1_std": 0.001},
+            {"split": "random", "resolution": 224, "shots": "all", "model": "dinov3_web", "classifier": "lp", "n_runs": 10, "val_acc_mean": 0.98, "val_acc_std": 0.001, "test_acc_mean": 0.979, "test_acc_std": 0.001, "test_macro_f1_mean": 0.978, "test_macro_f1_std": 0.001},
+            {"split": "random", "resolution": 224, "shots": "all", "model": "clip", "classifier": "lp", "n_runs": 10, "val_acc_mean": 0.97, "val_acc_std": 0.001, "test_acc_mean": 0.975, "test_acc_std": 0.001, "test_macro_f1_mean": 0.974, "test_macro_f1_std": 0.001},
+            {"split": "random", "resolution": 224, "shots": "all", "model": "resnet18", "classifier": "finetune", "n_runs": 5, "val_acc_mean": 0.98, "val_acc_std": 0.002, "test_acc_mean": 0.983, "test_acc_std": 0.002, "test_macro_f1_mean": 0.982, "test_macro_f1_std": 0.002},
+        ],
+        columns=SUMMARY_COLUMNS,
+    )
+    sentetik_boot = pd.DataFrame(
+        [
+            {"comparison_id": "H1_sat_vs_web_r224_random_kall_lp_test_acc", "category": "H1_birincil", "metric": "test_acc", "split": "random", "resolution": 224, "shots": "all", "classifier": "lp", "model_a": "dinov3_sat", "model_b": "dinov3_web", "n_seeds": 10, "n_test_a": 4050, "n_test_b": 4050, "n_boot": 100, "rng_seed": 12345, "observed_diff": -0.001, "ci_low": -0.005, "ci_high": 0.003, "ci_contains_zero": True, "positive_seeds": 5, "decision": "desteklenmiyor"},
+            {"comparison_id": "E2_sat_vs_web_r224_random_k1_lp_test_acc", "category": "kesifsel", "metric": "test_acc", "split": "random", "resolution": 224, "shots": "1", "classifier": "lp", "model_a": "dinov3_sat", "model_b": "dinov3_web", "n_seeds": 10, "n_test_a": 4050, "n_test_b": 4050, "n_boot": 100, "rng_seed": 12345, "observed_diff": -0.11, "ci_low": -0.15, "ci_high": -0.07, "ci_contains_zero": False, "positive_seeds": 0, "decision": ""},
+            {"comparison_id": "H2_delta_k1_minus_kall_r224_random_lp_test_acc", "category": "H2_birincil", "metric": "test_acc", "split": "random", "resolution": 224, "shots": "1_vs_all", "classifier": "lp", "model_a": "dinov3_sat", "model_b": "dinov3_web", "n_seeds": 10, "n_test_a": 4050, "n_test_b": 4050, "n_boot": 100, "rng_seed": 12345, "observed_diff": -0.109, "ci_low": -0.149, "ci_high": -0.069, "ci_contains_zero": False, "positive_seeds": 0, "decision": "ters yönde anlamlı"},
+        ],
+        columns=BOOTSTRAP_COLUMNS,
+    )
+    sentetik_dec = pd.DataFrame(
+        [
+            {"hypothesis": "H1", "comparison_id": "H1_sat_vs_web_r224_random_kall_lp_test_acc", "condition": "E1", "metric": "test_acc", "n_seeds": 10, "n_test_a": 4050, "n_test_b": 4050, "observed_diff": -0.001, "ci_low": -0.005, "ci_high": 0.003, "ci_contains_zero": True, "positive_seeds": 5, "decision": "desteklenmiyor"},
+        ],
+        columns=HYPOTHESIS_DECISIONS_COLUMNS,
+    )
+    sentetik_bulgular = summarize_key_findings_from_results(sentetik_sum, sentetik_dec, sentetik_boot)
+    assert abs(sentetik_bulgular["delta_k1_lp"]["observed_diff"] - (-0.11)) <= 1e-12
+    assert abs(sentetik_bulgular["delta_all_lp"]["observed_diff"] - (-0.001)) <= 1e-12
+
+    # 30) Demo özniteliği ↔ Faz 2 matris satırı kosinüs eşiği mantığı (sahte matris, GPU gerektirmez)
+    with tempfile.TemporaryDirectory() as tut_tmp_str:
+        tut_dir = Path(tut_tmp_str)
+        sahte_mat = rng_b_test.normal(0.0, 1.0, size=(20, 64)).astype(np.float32)
+        np.save(tut_dir / "clip_224.npy", sahte_mat)
+        satir_7 = sahte_mat[7].astype(np.float64)
+
+        # a) Küçük fp32 gürültüsü (batch 64 -> 1 farkı benzetimi): tutarlı sayılmalı
+        kucuk_gurultu = satir_7 + rng_b_test.normal(0.0, 1e-4, size=64)
+        s_ok = check_demo_feature_consistency(kucuk_gurultu, "clip", 7, tut_dir, cos_tol=0.9999, verbose=False)
+        assert s_ok is not None and s_ok["consistent"] is True and s_ok["cosine"] >= 0.9999
+        assert 0.0 < s_ok["max_abs_diff"] < 1e-3
+
+        # b) Birebir aynı satır: cos = 1, maks |Δ| = 0
+        s_esit = check_demo_feature_consistency(satir_7, "clip", 7, tut_dir, verbose=False)
+        assert s_esit is not None and abs(s_esit["cosine"] - 1.0) <= 1e-12 and s_esit["max_abs_diff"] == 0.0
+
+        # c) Yanlış satırla karşılaştırma / büyük sapma: eşiğin altında, UYARI durumu (hata fırlatmaz)
+        s_kotu = check_demo_feature_consistency(sahte_mat[3], "clip", 7, tut_dir, cos_tol=0.9999, verbose=False)
+        assert s_kotu is not None and s_kotu["consistent"] is False and s_kotu["cosine"] < 0.9999
+        buyuk_sapma = satir_7 + rng_b_test.normal(0.0, 0.1, size=64)
+        s_sapma = check_demo_feature_consistency(buyuk_sapma, "clip", 7, tut_dir, cos_tol=0.9999, verbose=False)
+        assert s_sapma is not None and s_sapma["consistent"] is False
+
+        # d) Matris yoksa veya features_dir=None ise kontrol atlanır
+        assert check_demo_feature_consistency(satir_7, "dinov3_sat", 7, tut_dir, verbose=False) is None
+        assert check_demo_feature_consistency(satir_7, "clip", 7, None, verbose=False) is None
+
     print(
-        "BAŞARILI: Tüm sentetik birim testleri (25/25 grup: veri + ön işleme + ResNet-18 + LP/kNN + Faz 5 istatistik/analiz) hatasız geçti."
+        "BAŞARILI: Tüm sentetik birim testleri (30/30 grup: veri + ön işleme + ResNet-18 + LP/kNN + Faz 5 istatistik + Faz 6 demo/ortam) hatasız geçti."
     )
 
 
@@ -8972,16 +9651,481 @@ else:
         "Faz 5 gerçek çıktı testleri atlandı."
     )
 
+
+def run_phase6_real_output_tests(
+    env_json_path: Path,
+    random_test_idx: np.ndarray | None,
+    summary_csv_path: Path,
+    decisions_csv_path: Path,
+    bootstrap_csv_path: Path,
+    key_findings: Mapping[str, Any] | None,
+    demo_dir: Path,
+    features_dir: Path,
+    runs_df: pd.DataFrame | None,
+    index_df: pd.DataFrame | None,
+    random_splits: Mapping[int, Mapping[str, np.ndarray]] | None,
+    acc_tol: float = DEMO_LP_ACC_TOL,
+) -> None:
+    """
+    Faz 6 gerçek çıktı kontrolleri (PROTOCOL.md 9, 11, 12 v1.8):
+    1) results/environment.json dosyasının şema ve anahtar bütünlüğü,
+    2) DEFAULT_DEMO_INDEX (11229) ve hazır alternatiflerin (15583, 22462) random_test.json içinde oluşu,
+    3) Bölüm 6.5 Ana Bulgular Özeti sayılarının summary.csv, hypothesis_decisions.csv ve bootstrap.csv ile eşleşmesi,
+    4) Demo LP başlıkları (.npz veya features/) mevcutsa yeniden eğitilen test_acc değerinin runs.csv ile <= acc_tol eşleşmesi.
+    """
+    assert env_json_path.is_file(), f"Ortam kaydı eksik: {env_json_path}"
+    env_icerik = json.loads(env_json_path.read_text(encoding="utf-8"))
+    for zorunlu_k in (
+        "protocol_version",
+        "is_kaggle",
+        "generated_at_utc",
+        "python",
+        "torch",
+        "torchvision",
+        "transformers",
+        "numpy",
+        "scikit_learn",
+        "pandas",
+        "cuda_version",
+        "gpu_name",
+    ):
+        assert zorunlu_k in env_icerik, f"environment.json içinde eksik anahtar: {zorunlu_k}"
+
+    if random_test_idx is not None:
+        r_kume = set(np.asarray(random_test_idx, dtype=np.int64).tolist())
+        assert DEFAULT_DEMO_INDEX in r_kume, f"DEFAULT_DEMO_INDEX ({DEFAULT_DEMO_INDEX}) random_test.json dışında!"
+        for alt_idx in DEMO_ALT_INDICES:
+            assert int(alt_idx) in r_kume, f"Alternatif demo indeksi ({alt_idx}) random_test.json dışında!"
+
+    if (
+        key_findings is not None
+        and summary_csv_path.is_file()
+        and decisions_csv_path.is_file()
+        and bootstrap_csv_path.is_file()
+    ):
+        sum_df = pd.read_csv(summary_csv_path, dtype={"shots": str})
+        dec_df = pd.read_csv(decisions_csv_path, dtype={"decision": str})
+        dec_df["decision"] = dec_df["decision"].fillna("").astype(str)
+        boot_df = pd.read_csv(bootstrap_csv_path, dtype={"shots": str, "decision": str})
+        boot_df["decision"] = boot_df["decision"].fillna("").astype(str)
+
+        e1_bulgu = key_findings["e1_models"]
+        for satir in e1_bulgu.to_dict(orient="records"):
+            es = sum_df[
+                (sum_df["split"] == "random")
+                & (sum_df["resolution"].astype(int) == 224)
+                & (sum_df["shots"].astype(str) == "all")
+                & (sum_df["model"] == satir["model"])
+                & (sum_df["classifier"] == satir["classifier"])
+            ].iloc[0]
+            assert abs(float(satir["test_acc_mean"]) - float(es["test_acc_mean"])) <= 1e-12
+            assert abs(float(satir["test_acc_std"]) - float(es["test_acc_std"])) <= 1e-12
+            assert abs(float(satir["test_macro_f1_mean"]) - float(es["test_macro_f1_mean"])) <= 1e-12
+
+        karar_bulgu = key_findings["decisions"]
+        assert karar_bulgu["hypothesis"].tolist() == dec_df["hypothesis"].tolist()
+        assert karar_bulgu["decision"].tolist() == dec_df["decision"].tolist()
+        assert np.allclose(
+            karar_bulgu["observed_diff"].to_numpy(dtype=np.float64),
+            dec_df["observed_diff"].to_numpy(dtype=np.float64),
+            atol=1e-12,
+        )
+
+        k1_satir = boot_df[boot_df["comparison_id"] == "E2_sat_vs_web_r224_random_k1_lp_test_acc"].iloc[0]
+        assert abs(float(key_findings["delta_k1_lp"]["observed_diff"]) - float(k1_satir["observed_diff"])) <= 1e-12
+
+    dogrulanan_demo_lp = 0
+    for m_adi in DEMO_MODELS:
+        baslik = fit_or_load_demo_lp_head(
+            model_key=m_adi,
+            demo_dir=demo_dir,
+            features_dir=features_dir,
+            runs_df=runs_df,
+            index_df=index_df,
+            random_splits=random_splits,
+            random_test_idx=random_test_idx,
+            acc_tol=acc_tol,
+            warn_on_mismatch=False,
+        )
+        if baslik is not None:
+            fark = abs(float(baslik["recomputed_test_acc"]) - float(baslik["recorded_test_acc"]))
+            assert fark <= float(acc_tol), (
+                f"{m_adi} demo LP test_acc farkı ({fark:.6f}) > tolerans ({acc_tol})!"
+            )
+            dogrulanan_demo_lp += 1
+
+    print(
+        f"BAŞARILI: Faz 6 ortam kaydı, demo indeksleri, Ana Bulgular tutarlılığı "
+        f"(ve mevcut {dogrulanan_demo_lp}/3 demo LP başlığı) doğrulandı."
+    )
+
+
+run_phase6_real_output_tests(
+    env_json_path=ENVIRONMENT_JSON_PATH,
+    random_test_idx=RANDOM_TEST_IDX,
+    summary_csv_path=SUMMARY_CSV_PATH,
+    decisions_csv_path=HYPOTHESIS_DECISIONS_CSV_PATH,
+    bootstrap_csv_path=BOOTSTRAP_CSV_PATH,
+    key_findings=KEY_FINDINGS_SUMMARY,
+    demo_dir=DEMO_DIR,
+    features_dir=FEATURES_DIR,
+    runs_df=PHASE5_RUNS_DF,
+    index_df=INDEX_DF,
+    random_splits=RANDOM_SPLITS,
+    acc_tol=DEMO_LP_ACC_TOL,
+)
+
 # %% [markdown]
 # ## 10. Demo
+#
+# Sunumda canlı çalıştırılmak üzere tasarlanan bu bölüm, tek bir uydu görüntüsü için **DINOv3-SAT**, **DINOv3-Web** ve **CLIP ViT-L/14** modellerinin Linear Probe sınıf olasılığı tahminlerini ve iki DINOv3 modelinin `14×14` **Patch-PCA** haritalarını `2×3` panelde yan yana gösterir (`PROTOCOL.md` Bölüm 9 ve 12, `v1.8`). Bu adım yeni bir deney değildir: E1 (`random`, `224 px`, `shots="all"`, `seed 0`) koşularında `results/runs.csv` içinde seçilmiş `λ` değerleriyle Faz 4'ün aynı standartlaştırma ve L-BFGS fonksiyonları kullanılarak LP ağırlıkları (`W, b, mean, std`) `results/demo/lp_{model}_e1_s0.npz` dosyalarına kaydedilir ve `test_acc` eşleşmesi (`tolerans = 1e-3`) denetlenir. Görüntü kodlayıcıları oturum belleğinde (`_DEMO_BACKBONE_CACHE`) tutulduğundan ilk yüklemeden sonraki canlı `run_demo(...)` çağrıları saniyenin altında tamamlanır ve GPU bulunmayan bilgisayarlarda CPU üzerinde de çalışır.
+
+# %%
+# 10.1 Canlı sunum demosu fonksiyon tanımları: oturum içi model önbelleği, tek görüntü çıkarımı ve 2x3 görsel panel
+
+_DEMO_BACKBONE_CACHE: dict[tuple[str, str], tuple[torch.nn.Module, int]] = {}
+
+
+def get_or_load_demo_backbone(
+    model_key: str,
+    device: torch.device,
+    hf_token: str | None,
+    rgb_sample_uint8: np.ndarray,
+) -> tuple[torch.nn.Module, int]:
+    """
+    Faz 2'nin load_and_verify_vision_backbone fonksiyonunu yeniden kullanarak modeli yükler;
+    aynı oturumda aynı cihaz üzerinde zaten yüklüyse bellekteki örneği doğrudan döndürür.
+    """
+    anahtar = (str(model_key), str(device))
+    if anahtar in _DEMO_BACKBONE_CACHE:
+        return _DEMO_BACKBONE_CACHE[anahtar]
+
+    model, kontrol = load_and_verify_vision_backbone(
+        model_key=model_key,
+        spec=FROZEN_MODEL_SPECS[model_key],
+        rgb_sample_uint8=rgb_sample_uint8[:1],
+        device=device,
+        hf_token=hf_token,
+    )
+    num_reg = int(kontrol["num_register_tokens"])
+    _DEMO_BACKBONE_CACHE[anahtar] = (model, num_reg)
+    return model, num_reg
+
+
+def extract_single_image_demo_representations(
+    rgb64_uint8: np.ndarray,
+    device: torch.device,
+    hf_token: str | None,
+    models: Sequence[str] = DEMO_MODELS,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """
+    Tek bir (64, 64, 3) uint8 RGB görüntü için:
+    - models listesindeki her modelin 224 px öznitelik vektörünü (DINOv3: 2048B, CLIP: 1024B),
+    - DINOv3-SAT ve DINOv3-Web modellerinin (14, 14, 3) RGB Patch-PCA haritalarını döndürür.
+    """
+    ornek_yigin = np.asarray(rgb64_uint8, dtype=np.uint8)[None, ...]
+    assert ornek_yigin.shape == (1, *IMAGE_SHAPE)
+
+    oznitelikler: dict[str, np.ndarray] = {}
+    patch_pca_haritalari: dict[str, np.ndarray] = {}
+    beklenen_yama = PATCH_PCA_GRID_SIZE * PATCH_PCA_GRID_SIZE  # 196
+
+    for m_adi in models:
+        spec = FROZEN_MODEL_SPECS[m_adi]
+        arch = str(spec["arch"])
+        patch_size = int(spec["patch_size"])
+        model, num_reg = get_or_load_demo_backbone(
+            model_key=m_adi,
+            device=device,
+            hf_token=hf_token,
+            rgb_sample_uint8=ornek_yigin,
+        )
+        x_t = preprocess_rgb_batch(
+            ornek_yigin,
+            resolution=224,
+            mean=MODEL_NORMALIZATION[m_adi]["mean"],
+            std=MODEL_NORMALIZATION[m_adi]["std"],
+        ).to(device)
+
+        with torch.inference_mode():
+            if arch == "dinov3":
+                ciktilar = model(pixel_values=x_t)
+                son_gizli = ciktilar.last_hidden_state
+                havuzlanmis = pool_dinov3_tokens(
+                    last_hidden_state=son_gizli,
+                    num_register_tokens=num_reg,
+                    expected_patches=beklenen_yama,
+                )
+                patch_np = son_gizli[0, 1 + num_reg :, :].detach().cpu().numpy()
+                patch_pca_haritalari[m_adi] = compute_patch_pca_rgb_map(
+                    patch_np, grid_size=PATCH_PCA_GRID_SIZE
+                )
+            elif arch == "clip":
+                havuzlanmis = forward_vision_features(
+                    model=model,
+                    pixel_values=x_t,
+                    arch=arch,
+                    num_register_tokens=num_reg,
+                    resolution=224,
+                    patch_size=patch_size,
+                )
+            else:
+                raise ValueError(f"Desteklenmeyen demo mimarisi: {arch}")
+
+        feat_1d = havuzlanmis[0].detach().cpu().numpy().astype(np.float32)
+        assert bool(np.isfinite(feat_1d).all()), f"{m_adi} demo özniteliğinde NaN/Inf!"
+        oznitelikler[m_adi] = feat_1d
+
+    return oznitelikler, patch_pca_haritalari
+
+
+def render_demo_panel(
+    rgb64_uint8: np.ndarray,
+    meta: Mapping[str, Any],
+    probs_by_model: Mapping[str, np.ndarray],
+    patch_pca_by_model: Mapping[str, np.ndarray],
+    save_path: Path | None = DEMO_FIG_PATH,
+    class_names: Sequence[str] = CLASS_NAMES,
+) -> plt.Figure:
+    """
+    2x3 canlı demo görselini oluşturur:
+    - Üst satır: Girdi görüntüsü (64x64) | DINOv3-SAT Patch-PCA (14x14) | DINOv3-Web Patch-PCA (14x14)
+    - Alt satır: DINOv3-SAT | DINOv3-Web | CLIP ViT-L/14 için ilk 3 sınıf olasılığı yatay çubuk grafiği (%)
+    """
+    fig, eksenler = plt.subplots(2, 3, figsize=(13.8, 7.8))
+
+    # Üst sol: girdi görüntüsü
+    ax_img = eksenler[0, 0]
+    ax_img.imshow(rgb64_uint8, interpolation="nearest")
+    ax_img.set_xticks([])
+    ax_img.set_yticks([])
+    if meta.get("true_class") is not None:
+        girdi_baslik = (
+            f"Test Görüntüsü (idx={meta['index']})\n"
+            f"{meta['filename']} | Gerçek: {meta['true_class']}"
+        )
+    else:
+        orj_g, orj_y = meta.get("original_size", (64, 64))
+        girdi_baslik = f"Kullanıcı Görüntüsü ({meta['filename']})\nOrijinal: {orj_g}×{orj_y} → 64×64"
+    ax_img.set_title(girdi_baslik, fontsize=10.5, fontweight="bold")
+
+    # Üst orta ve sağ: DINOv3-SAT ve DINOv3-Web Patch-PCA
+    for sutun_i, m_pca in enumerate(("dinov3_sat", "dinov3_web"), start=1):
+        ax_pca = eksenler[0, sutun_i]
+        ax_pca.imshow(patch_pca_by_model[m_pca], interpolation="nearest")
+        ax_pca.set_xticks([])
+        ax_pca.set_yticks([])
+        ax_pca.set_title(
+            f"{MODEL_DISPLAY_NAMES[m_pca]}\nPatch-PCA Haritası (14×14)",
+            fontsize=10.5,
+            fontweight="bold",
+        )
+
+    # Alt satır: 3 model için ilk 3 sınıf olasılığı (%)
+    gercek_etiket = meta.get("true_label")
+    for sutun_i, m_adi in enumerate(DEMO_MODELS):
+        ax_bar = eksenler[1, sutun_i]
+        olasiliklar = np.asarray(probs_by_model[m_adi], dtype=np.float64)
+        ilk3_idx = np.argsort(-olasiliklar)[:3]
+        ilk3_isim = [str(class_names[int(c)]) for c in ilk3_idx]
+        ilk3_yuzde = [float(olasiliklar[int(c)]) * 100.0 for c in ilk3_idx]
+
+        y_konum = np.arange(3, dtype=np.float64)[::-1]
+        renk = MODEL_COLORS[m_adi]
+        ax_bar.barh(
+            y_konum,
+            ilk3_yuzde,
+            height=0.56,
+            color=renk,
+            alpha=0.88,
+            edgecolor="#222222",
+            linewidth=0.8,
+        )
+        for y_k, deger_yuzde in zip(y_konum, ilk3_yuzde):
+            metin_x = min(deger_yuzde + 1.8, 96.0)
+            ax_bar.text(metin_x, y_k, f"%{deger_yuzde:.1f}", va="center", ha="left", fontsize=9.2)
+
+        ax_bar.set_yticks(y_konum)
+        ax_bar.set_yticklabels(ilk3_isim, fontsize=9.5)
+        ax_bar.set_xlim(0.0, 114.0)
+        ax_bar.set_xlabel("Tahmin Olasılığı (%)")
+        ax_bar.grid(True, axis="x", linestyle="--", alpha=0.35)
+
+        en_ust_tahmin = int(ilk3_idx[0])
+        if gercek_etiket is not None:
+            durum = "Doğru" if en_ust_tahmin == int(gercek_etiket) else "Yanlış"
+            alt_baslik = f"{MODEL_DISPLAY_NAMES[m_adi]} (LP — {durum})"
+        else:
+            alt_baslik = f"{MODEL_DISPLAY_NAMES[m_adi]} (LP — İlk 3 Sınıf)"
+        ax_bar.set_title(alt_baslik, fontsize=10.5, fontweight="bold")
+
+    fig.suptitle(
+        "Canlı Demo — Dondurulmuş Görüntü Temsilleri (E1 Linear Probe Tahminleri ve DINOv3 Patch-PCA)",
+        fontsize=12.5,
+        y=1.01,
+    )
+    fig.tight_layout()
+
+    if save_path is not None:
+        _atomic_save_figure(fig, Path(save_path))
+        print(f"Demo görseli kaydedildi: {save_path}")
+    else:
+        if "agg" not in str(plt.get_backend()).lower():
+            plt.show()
+        plt.close(fig)
+    return fig
+
+
+def run_demo(
+    index: int | None = None,
+    image_path: str | Path | None = None,
+    save_path: Path | None = DEMO_FIG_PATH,
+) -> dict[str, Any] | None:
+    """
+    Sunumda tek hücreden çağrılan canlı demo fonksiyonu (PROTOCOL.md 9, 12 v1.8):
+    - Varsayılan olarak splits/random_test.json içinden DEFAULT_DEMO_INDEX (11229) görüntüsünü kullanır.
+    - image_path verilirse dışarıdan yüklenen RGB görüntüyü 64x64 -> 224x224 hattından geçirir.
+    - GPU varsa GPU'da, yoksa CPU üzerinde çalışır; modeller oturum içinde bir kez yüklenir.
+    """
+    runs_kaynagi = (
+        PHASE5_RUNS_DF
+        if PHASE5_RUNS_DF is not None
+        else (
+            pd.read_csv(RUNS_CSV_PATH, dtype={"run_id": str, "shots": str})
+            if RUNS_CSV_PATH.is_file()
+            else None
+        )
+    )
+
+    rgb64_u8, meta = prepare_demo_rgb64_uint8(
+        index=index,
+        image_path=image_path,
+        rgb_uint8=RGB_UINT8,
+        index_df=INDEX_DF,
+        random_test_idx=RANDOM_TEST_IDX,
+        default_index=DEFAULT_DEMO_INDEX,
+    )
+
+    lp_basliklari: dict[str, dict[str, Any]] = {}
+    for m_adi in DEMO_MODELS:
+        baslik = fit_or_load_demo_lp_head(
+            model_key=m_adi,
+            demo_dir=DEMO_DIR,
+            features_dir=FEATURES_DIR,
+            runs_df=runs_kaynagi,
+            index_df=INDEX_DF,
+            random_splits=RANDOM_SPLITS,
+            random_test_idx=RANDOM_TEST_IDX,
+            acc_tol=DEMO_LP_ACC_TOL,
+            warn_on_mismatch=True,
+        )
+        if baslik is None:
+            print(
+                f"BİLGİ: Demo LP ağırlıkları ({DEMO_DIR / f'lp_{m_adi}_e1_s0.npz'}) ve "
+                f"224 px öznitelik matrisi yerel diskte bulunmadığı için canlı demo atlandı."
+            )
+            return None
+        lp_basliklari[m_adi] = baslik
+
+    if rgb64_u8 is None:
+        if IS_KAGGLE:
+            raise RuntimeError(
+                "Kaggle ortamında test indeksiyle demo çalıştırmak için cache/eurosat_rgb_uint8.npy mevcut olmalıdır!"
+            )
+        print(
+            "BİLGİ: cache/eurosat_rgb_uint8.npy yerel diskte bulunmadığı ve image_path verilmediği için "
+            "canlı demo atlandı (image_path verilerek veya Kaggle'da çalıştırılabilir)."
+        )
+        return None
+
+    cihaz = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    hf_token = get_hf_token(IS_KAGGLE)
+    onbellekte_tam = all((m_adi, str(cihaz)) in _DEMO_BACKBONE_CACHE for m_adi in DEMO_MODELS)
+    if not onbellekte_tam and not hf_token:
+        if IS_KAGGLE:
+            raise RuntimeError(
+                "Canlı demoda DINOv3 modellerini yüklemek için Kaggle Secrets altında HF_TOKEN tanımlı olmalıdır!"
+            )
+        print("BİLGİ: HF_TOKEN ortam değişkeni tanımlı olmadığı için yerel ortamda canlı demo atlandı.")
+        return None
+
+    oznitelikler, patch_pca = extract_single_image_demo_representations(
+        rgb64_uint8=rgb64_u8,
+        device=cihaz,
+        hf_token=hf_token,
+        models=DEMO_MODELS,
+    )
+    olasiliklar = {
+        m_adi: predict_demo_lp_probs(oznitelikler[m_adi], lp_basliklari[m_adi])
+        for m_adi in DEMO_MODELS
+    }
+
+    # Test kümesi indeksiyle çağrıldıysa demo özniteliğini Faz 2 matris satırıyla karşılaştır
+    # (image_path ile verilen görüntülerde veya features/ yoksa kontrol atlanır)
+    tutarlilik: dict[str, dict[str, Any]] = {}
+    if meta.get("source") == "random_test":
+        for m_adi in DEMO_MODELS:
+            sonuc = check_demo_feature_consistency(
+                feature_1d=oznitelikler[m_adi],
+                model_key=m_adi,
+                index=int(meta["index"]),
+                features_dir=FEATURES_DIR,
+                cos_tol=DEMO_FEATURE_COS_TOL,
+            )
+            if sonuc is not None:
+                tutarlilik[m_adi] = sonuc
+
+    ozet_satirlari: list[dict[str, Any]] = []
+    for m_adi in DEMO_MODELS:
+        p_vec = olasiliklar[m_adi]
+        ust_c = int(np.argmax(p_vec))
+        ozet_satirlari.append(
+            {
+                "Model": MODEL_DISPLAY_NAMES[m_adi],
+                "Tahmin": CLASS_NAMES[ust_c],
+                "Olasılık (%)": round(float(p_vec[ust_c]) * 100.0, 2),
+                "Gerçek Sınıf": meta.get("true_class") or "-",
+            }
+        )
+    print("\n=== Canlı Demo Tahmin Özeti ===")
+    print(pd.DataFrame(ozet_satirlari).to_string(index=False))
+
+    render_demo_panel(
+        rgb64_uint8=rgb64_u8,
+        meta=meta,
+        probs_by_model=olasiliklar,
+        patch_pca_by_model=patch_pca,
+        save_path=save_path,
+        class_names=CLASS_NAMES,
+    )
+    return {
+        "meta": dict(meta),
+        "probs": olasiliklar,
+        "patch_pca": patch_pca,
+        "feature_consistency": tutarlilik,
+    }
+
+# %%
+# 10.2 Sunumda çalıştırılacak tekil canlı demo hücresi
+# Hazır test kümesi alternatifleri (splits/random_test.json içinden):
+#   - index=11229 : Highway_2230.jpg (Varsayılan — DINOv3-SAT ve DINOv3-Web yüksek güvenle uzlaşıyor)
+#   - index=15583 : Pasture_1584.jpg (Anlaşmazlık — DINOv3-SAT doğru [Pasture], DINOv3-Web yanlış [PermanentCrop])
+#   - index=22462 : River_963.jpg    (Anlaşmazlık — DINOv3-Web doğru [River], DINOv3-SAT yanlış [Highway])
+# Kullanıcı görüntüsü için: run_demo(image_path="ornek_goruntu.jpg")
+
+DEMO_RESULT = run_demo(
+    index=DEFAULT_DEMO_INDEX,
+    image_path=DEMO_IMAGE_PATH,
+    save_path=DEMO_FIG_PATH,
+)
 
 # %% [markdown]
 # ## Çıktı paketi
 #
-# Kaggle ortamında çalışıldığında `splits/`, `figures/` ve `results/` klasörlerini (`splits/manifest.json` dahil; `PROTOCOL.md`, `features/`, `cache/` ve `data/` hariç) tek bir `/kaggle/working/ciktilar.zip` arşivinde toplar.
+# Kaggle oturumunun sonunda üretilen bütün bölme dosyaları (`splits/`), sonuç tabloları ve demo ağırlıkları (`results/`) ile görseller (`figures/`) tek bir `/kaggle/working/ciktilar.zip` arşivinde paketlenir (`PROTOCOL.md` Bölüm 12). Büyük ham veri arşivleri (`data/`), sıkıştırılmamış piksel önbelleği (`cache/`) ve öznitelik matrisleri (`features/`) arşive dahil edilmeyerek dosya boyutu küçük tutulur. Defter çıktısının okunabilir kalması amacıyla yüzlerce tahmin dosyasının tek tek dökümü yerine klasör bazında özet tablo ve örnek dosya kayıtları yazdırılır.
 
 # %%
-# Kaggle çıktılarının tekil küçük zip arşivinde paketlenmesi (PROTOCOL.md 12 v1.4)
+# Kaggle çıktılarının tekil küçük zip arşivinde paketlenmesi ve kompakt özet raporu (PROTOCOL.md 12 v1.8)
 
 
 def build_kaggle_output_zip(
@@ -9022,12 +10166,44 @@ def build_kaggle_output_zip(
     return pd.DataFrame(kayitlar)
 
 
+def summarize_output_zip_contents(zip_df: pd.DataFrame) -> pd.DataFrame:
+    """ciktilar.zip içerik tablosunu yüzlerce satır basmadan alt klasör gruplarına göre özetler."""
+    if len(zip_df) == 0:
+        return pd.DataFrame(columns=["grup", "dosya_sayisi", "ham_mb", "sikistirilmis_mb"])
+
+    def _grup_adi(yol_str: str) -> str:
+        parcalar = PurePosixPath(yol_str).parts
+        if len(parcalar) >= 3 and parcalar[0] == "results":
+            return f"results/{parcalar[1]}"
+        return parcalar[0] if parcalar else "diger"
+
+    calisma = zip_df.copy()
+    calisma["grup"] = calisma["dosya"].astype(str).map(_grup_adi)
+    ozet = (
+        calisma.groupby("grup", as_index=False)
+        .agg(
+            dosya_sayisi=("dosya", "count"),
+            ham_mb=("ham_kb", lambda s: round(float(s.sum()) / 1024.0, 2)),
+            sikistirilmis_mb=("sikistirilmis_kb", lambda s: round(float(s.sum()) / 1024.0, 2)),
+        )
+        .sort_values("grup", kind="mergesort")
+        .reset_index(drop=True)
+    )
+    return ozet
+
+
 if IS_KAGGLE:
     _zip_icerik_df = build_kaggle_output_zip(ROOT_DIR, OUTPUT_ZIP_PATH)
     _toplam_zip_mb = OUTPUT_ZIP_PATH.stat().st_size / (1024 * 1024)
-    print(f"=== Çıktı Paketi Oluşturuldu: {OUTPUT_ZIP_PATH} ({_toplam_zip_mb:.2f} MB) ===")
+    print(
+        f"=== Çıktı Paketi Oluşturuldu: {OUTPUT_ZIP_PATH} "
+        f"({len(_zip_icerik_df)} dosya, {_toplam_zip_mb:.2f} MB) ==="
+    )
     if len(_zip_icerik_df) > 0:
-        print(_zip_icerik_df.to_string(index=False))
+        print(summarize_output_zip_contents(_zip_icerik_df).to_string(index=False))
+        _ornek_dosyalar = pd.concat([_zip_icerik_df.head(3), _zip_icerik_df.tail(3)]).drop_duplicates()
+        print("\nÖrnek arşiv girdileri (ilk 3 ve son 3):")
+        print(_ornek_dosyalar.to_string(index=False))
     else:
         print("  Uyarı: Arşive eklenecek dosya bulunamadı.")
 else:
