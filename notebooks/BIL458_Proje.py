@@ -16,7 +16,7 @@
 # # Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 #
 # - **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
-# - **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
+# - **Ekip:** Furkan Başarır (23120205018), Bora Ertek (23120205040), Furkan Topçu (24120205080)
 # - **Protokol Sürümü:** `PROTOCOL.md` v1.8
 #
 # Bu çalışma defteri, deney protokolündeki bütün kararları dış kod bağımlılığı olmaksızın tek başına uygulayan uçtan uca teslim defteridir. Hesaplanan tüm ara ürünler (`splits/`, `cache/`, `features/`, `results/`, `figures/`) atomik olarak diske kaydedilir; kayıtlı ve doğrulanmış dosya mevcutsa yeniden hesaplanmadan doğrudan yüklenir.
