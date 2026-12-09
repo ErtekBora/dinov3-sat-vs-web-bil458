@@ -105,14 +105,14 @@
 <!-- TABLE:COMPLEXITY -->
 | Model | Çözünürlük | Toplam Parametre | Eğitilebilir Parametre | GFLOP / Görüntü | T4 Hızı (görüntü/sn) | 27k Çıkarım Süresi (sn) |
 |---|---:|---:|---:|---:|---:|---:|
-| `dinov3_sat` | `64` | `303129600` | `0` | `12.75` | `253.697` | `121.602` |
-| `dinov3_sat` | `128` | `303129600` | `0` | `42.24` | `78.395` | `357.927` |
-| `dinov3_sat` | `224` | `303129600` | `0` | `125.68` | `23.624` | `1193.357` |
-| `dinov3_web` | `64` | `303129600` | `0` | `12.75` | `220.286` | `125.162` |
-| `dinov3_web` | `128` | `303129600` | `0` | `42.24` | `79.071` | `358.636` |
-| `dinov3_web` | `224` | `303129600` | `0` | `125.68` | `23.579` | `1197.159` |
-| `clip` | `224` | `303179776` | `0` | `162.02` | `21.295` | `1323.570` |
-| `resnet18` | `224` | `11181642` | `11181642` | `3.63` | `661.122` | `-` |
+| `dinov3_sat` | `64` | `303129600` | `0` | `12.75` | `257.164` | `123.258` |
+| `dinov3_sat` | `128` | `303129600` | `0` | `42.24` | `76.051` | `367.893` |
+| `dinov3_sat` | `224` | `303129600` | `0` | `125.68` | `22.998` | `1230.157` |
+| `dinov3_web` | `64` | `303129600` | `0` | `12.75` | `212.711` | `128.815` |
+| `dinov3_web` | `128` | `303129600` | `0` | `42.24` | `76.794` | `367.554` |
+| `dinov3_web` | `224` | `303129600` | `0` | `125.68` | `22.946` | `1232.898` |
+| `clip` | `224` | `303179776` | `0` | `162.02` | `21.279` | `1330.396` |
+| `resnet18` | `224` | `11181642` | `11181642` | `3.63` | `614.656` | `-` |
 <!-- /TABLE:COMPLEXITY -->
 
 ---
@@ -145,7 +145,8 @@ dinov3-sat-vs-web-bil458/
 ### A) Kaggle Üzerinde Sıfırdan Temiz Çalıştırma (Teslim Koşusu)
 1. Hugging Face hesabınızla `facebook/dinov3-vitl16-pretrain-sat493m` ve `facebook/dinov3-vitl16-pretrain-lvd1689m` model sayfalarındaki lisans koşullarını onaylayın ve okuma yetkili bir erişim anahtarı oluşturun.
 2. [`notebooks/BIL458_Proje.ipynb`](notebooks/BIL458_Proje.ipynb) dosyasını Kaggle'a yükleyin; **Add-ons → Secrets** altına `HF_TOKEN` adıyla anahtarınızı ekleyin (anahtar koda kesinlikle yazılmaz).
-3. Sağ panelden **`Accelerator = GPU T4`** ve **`Internet = On`** ayarlarını açın; hiçbir *Input* bağlamadan **`Save Version → Save & Run All`** başlatın (~4,8–5,2 saat).
+3. Sağ panelden **`Accelerator = GPU T4`** ve **`Internet = On`** ayarlarını açın; hiçbir *Input* bağlamadan **`Save Version → Save & Run All`** başlatın (ölçülen süre: 4 sa 41 dk).
+4. **Tekrar üretilebilirlik:** Bağımsız bir hesapta yapılan ikinci temiz çalıştırmada 605 koşunun test doğrulukları, bootstrap güven aralıkları ve 5/5 hipotez kararı önceki çıktılarla birebir aynı çıkmıştır (`python scripts/compare_runs.py <eski> <yeni>`; yalnızca süre ölçümleri farklıdır).
 
 ### B) Sunum Günü Canlı Demo Modu
 1. Kaggle'da final sürümün çıktısını (ve öznitelik/önbellek girdisini) **Add Input** ile bağlayıp bir kez **`Run All`** çalıştırın (~1,5–2,7 dakikada tamamlanmış fazlar atlanır ve modeller demo önbelleğine yüklenir).
