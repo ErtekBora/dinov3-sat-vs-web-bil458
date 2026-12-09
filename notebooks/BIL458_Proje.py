@@ -5,6 +5,7 @@
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
+#       jupytext_version: 1.19.8
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
@@ -15,7 +16,7 @@
 # # Uydu Görüntülerinde Alana Özgü Ön Eğitimin Etkisi: Uydu ve Web Verisiyle Ön Eğitimli DINOv3 Modellerinin EuroSAT Üzerinde Karşılaştırılması
 #
 # - **Ders:** BİL458 Bilgisayarlı Görme — Doç. Dr. Murat GEZER
-# - **Ekip:** Furkan Başarır, Bora Ertek, Furkan Topçu
+# - **Ekip:** Furkan Başarır (23120205018), Bora Ertek (23120205040), Furkan Topçu (24120205080)
 # - **Protokol Sürümü:** `PROTOCOL.md` v1.8
 #
 # Bu çalışma defteri, deney protokolündeki bütün kararları dış kod bağımlılığı olmaksızın tek başına uygulayan uçtan uca teslim defteridir. Hesaplanan tüm ara ürünler (`splits/`, `cache/`, `features/`, `results/`, `figures/`) atomik olarak diske kaydedilir; kayıtlı ve doğrulanmış dosya mevcutsa yeniden hesaplanmadan doğrudan yüklenir.
@@ -8909,9 +8910,11 @@ def run_synthetic_unit_tests() -> None:
 
         demo_tr_idx = np.arange(0, 40, dtype=np.int64)
         demo_te_idx = np.arange(40, 50, dtype=np.int64)
-        x_tr_t = torch.tensor(x_demo_mat[demo_tr_idx], dtype=torch.float32)
-        y_tr_t = torch.tensor(y_demo_lbl[demo_tr_idx], dtype=torch.long)
-        x_te_t = torch.tensor(x_demo_mat[demo_te_idx], dtype=torch.float32)
+        # Referans LP, fit_or_load_demo_lp_head ile aynı cihazda eğitilir (CPU/GPU farki olasılıkları saptırır)
+        ref_cihaz = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        x_tr_t = torch.tensor(x_demo_mat[demo_tr_idx], dtype=torch.float32, device=ref_cihaz)
+        y_tr_t = torch.tensor(y_demo_lbl[demo_tr_idx], dtype=torch.long, device=ref_cihaz)
+        x_te_t = torch.tensor(x_demo_mat[demo_te_idx], dtype=torch.float32, device=ref_cihaz)
         x_tr_s, _, x_te_s, _, _ = standardize_from_train(x_tr_t, x_tr_t[:1], x_te_t)
         assert x_te_s is not None
         ref_lp = fit_linear_probe_lbfgs(x_tr_s, y_tr_t, reg_lambda=1e-2, num_classes=10, max_iter=LP_MAX_ITER)

@@ -1,0 +1,22 @@
+{
+  "protocol_version": "v1.8",
+  "is_kaggle": true,
+  "generated_at_utc": "2026-12-08T22:01:27.040104+00:00",
+  "python": "3.13.16",
+  "platform": "Linux-6.18.55+-x86_64-with-glibc2.39",
+  "numpy": "2.1.3",
+  "pandas": "2.3.3",
+  "scikit_learn": "1.6.1",
+  "pillow": "13.0.0",
+  "matplotlib": "3.10.0",
+  "requests": "2.34.2",
+  "torch": "2.11.0+cu130",
+  "torchvision": "0.26.0+cu130",
+  "transformers": "5.20.2",
+  "rasterio": "1.5.2",
+  "pyproj": "3.8.0",
+  "cuda_available": true,
+  "cuda_version": "13.0",
+  "gpu_count": 2,
+  "gpu_name": "Tesla T4"
+}
